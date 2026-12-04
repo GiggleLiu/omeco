@@ -10,6 +10,12 @@ omeco adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 `anneal_refine_rounds(seed, code, sizes, config, rounds, &RoundsOptions::default())`
 for identical behavior.
 
+- `slice_code` / `TreeSASlicer` is now deterministic: ties between labels
+  with equal counts are broken by smallest label index (previously dependent on
+  `HashMap` iteration order), and the non-fixed sliced labels in the returned
+  `SlicedEinsum` are in ascending index order after the fixed slices. For
+  tie-free inputs the chosen slices are unchanged; only their order in
+  `slicing` may differ (#45, request 2).
 - Added `treesa::RoundsOptions` and `anneal_refine_rounds`, including an
   exactly work-matched cold-only control (`surgery: false`) and an incumbent
   ratchet that makes the loop monotone in its round count.
