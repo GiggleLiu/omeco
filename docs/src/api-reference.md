@@ -217,16 +217,20 @@ TreeSA(ntrials=10, niters=100, score=ScoreFunction(sc_target=28.0))
 class TreeSASlicer:
     def __init__(
         self,
-        ntrials: int = 1,
-        niters: int = 50,
+        ntrials: int = 10,
+        niters: int = 10,
+        betas: Optional[List[float]] = None,
         fixed_slices: Optional[List[int]] = None,
-        score: Optional[ScoreFunction] = None
+        optimization_ratio: float = 2.0,
+        score: Optional[ScoreFunction] = None,
+        forbidden_slices: Optional[List[int]] = None
     )
-    
+
     @staticmethod
     def fast(
         fixed_slices: Optional[List[int]] = None,
-        score: Optional[ScoreFunction] = None
+        score: Optional[ScoreFunction] = None,
+        forbidden_slices: Optional[List[int]] = None
     ) -> TreeSASlicer
 ```
 
@@ -235,8 +239,11 @@ Simulated annealing slicer.
 **Parameters**:
 - `ntrials`: Number of trials
 - `niters`: Iterations per trial
+- `betas`: Inverse temperature schedule
 - `fixed_slices`: Indices that must be sliced
+- `optimization_ratio`: Ratio for determining optimization iterations
 - `score`: Score function
+- `forbidden_slices`: Indices that must never be sliced (e.g., output indices)
 
 **Example**:
 ```python
@@ -245,6 +252,9 @@ TreeSASlicer.fast(score=ScoreFunction(sc_target=25.0))
 
 # Force slicing on specific indices
 TreeSASlicer.fast(fixed_slices=[1, 2])
+
+# Keep output indices out of the sliced set
+TreeSASlicer.fast(score=ScoreFunction(sc_target=25.0), forbidden_slices=out)
 ```
 
 ### Configuration Classes

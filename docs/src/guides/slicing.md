@@ -159,7 +159,7 @@ print(f"Automatically sliced indices: {sliced.slicing()}")
 - Indices not in the output (no outer loop needed)
 
 **Poor candidates**:
-- Output indices (can't slice without changing result structure)
+- Output indices (can't slice without changing result structure; pass `forbidden_slices=out` to prevent the slicer from choosing them)
 - Small dimensions (little memory benefit)
 - Indices that would cause many small intermediate tensors
 

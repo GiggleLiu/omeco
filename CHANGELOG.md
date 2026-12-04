@@ -8,8 +8,18 @@ omeco adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Breaking:** `treesa::anneal_surgery_rounds` is removed; use
 `anneal_refine_rounds(seed, code, sizes, config, rounds, &RoundsOptions::default())`
-for identical behavior.
+for identical behavior. `TreeSASlicer` also gained a public `forbidden_slices`
+field, so struct literals without `..Default::default()` must include it.
 
+- Added `TreeSASlicer::forbidden_slices` / `with_forbidden_slices`,
+  `Slicer::with_forbidden` / `Slicer::is_forbidden`, and
+  `slicer::label_index_map`: labels (same 0-based internal index convention as
+  `fixed_slices`) the slicer must never slice, e.g. output labels (#45, request 1).
+  If a label is both fixed and forbidden, the fixed slice wins. If all useful
+  labels are forbidden, slicing stops early once stalled and `sc_target` may be
+  unmet. `Slicer::new` and `TreeSASlicer::new` are unchanged. Python:
+  `TreeSASlicer(..., forbidden_slices=None)`, `TreeSASlicer.fast(forbidden_slices=...)`
+  and a `forbidden_slices` getter.
 - `slice_code` / `TreeSASlicer` is now deterministic: ties between labels
   with equal counts are broken by smallest internal label index (first-appearance
   order in `original_ixs`, previously dependent on `HashMap` iteration order),

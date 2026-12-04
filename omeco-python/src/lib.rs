@@ -682,12 +682,17 @@ impl PyTreeSA {
 ///                   be included in the slicing and cannot be removed during optimization.
 ///     optimization_ratio: Ratio for iteration count (default: 2.0).
 ///     score: Score function for evaluating solutions (default: ScoreFunction(sc_target=30.0)).
+///     forbidden_slices: List of index labels that must never be sliced (e.g. output
+///                       labels). If a label is also in fixed_slices, the fixed slice wins.
+///                       If all useful labels are forbidden, sc_target may be unmet.
 #[pyclass(name = "TreeSASlicer")]
 #[derive(Clone)]
 pub struct PyTreeSASlicer {
     inner: TreeSASlicer,
     /// Fixed slices as user-provided labels (converted to indices in slice_code)
     fixed_slices_labels: Vec<i64>,
+    /// Forbidden slices as user-provided labels (converted to indices in slice_code)
+    forbidden_slices_labels: Vec<i64>,
 }
 
 #[pymethods]
@@ -701,8 +706,9 @@ impl PyTreeSASlicer {
     ///     fixed_slices: List of index labels that must be sliced (default: []).
     ///     optimization_ratio: Ratio for iteration count (default: 2.0).
     ///     score: Score function for evaluating solutions. If None, uses default with sc_target=30.0.
+    ///     forbidden_slices: List of index labels that must never be sliced (default: []).
     #[new]
-    #[pyo3(signature = (ntrials=10, niters=10, betas=None, fixed_slices=None, optimization_ratio=2.0, score=None))]
+    #[pyo3(signature = (ntrials=10, niters=10, betas=None, fixed_slices=None, optimization_ratio=2.0, score=None, forbidden_slices=None))]
     fn new(
         ntrials: usize,
         niters: usize,
@@ -710,6 +716,7 @@ impl PyTreeSASlicer {
         fixed_slices: Option<Vec<i64>>,
         optimization_ratio: f64,
         score: Option<PyScoreFunction>,
+        forbidden_slices: Option<Vec<i64>>,
     ) -> Self {
         let default_betas: Vec<f64> = (0..=20).map(|i| 14.0 + 0.05 * i as f64).collect();
         let betas = betas.unwrap_or(default_betas);
@@ -727,6 +734,7 @@ impl PyTreeSASlicer {
                 ..Default::default()
             },
             fixed_slices_labels,
+            forbidden_slices_labels: forbidden_slices.unwrap_or_default(),
         }
     }
 
@@ -735,9 +743,14 @@ impl PyTreeSASlicer {
     /// Args:
     ///     fixed_slices: List of index labels that must be sliced (default: []).
     ///     score: Score function for evaluating solutions. If None, uses default.
+    ///     forbidden_slices: List of index labels that must never be sliced (default: []).
     #[staticmethod]
-    #[pyo3(signature = (fixed_slices=None, score=None))]
-    fn fast(fixed_slices: Option<Vec<i64>>, score: Option<PyScoreFunction>) -> Self {
+    #[pyo3(signature = (fixed_slices=None, score=None, forbidden_slices=None))]
+    fn fast(
+        fixed_slices: Option<Vec<i64>>,
+        score: Option<PyScoreFunction>,
+        forbidden_slices: Option<Vec<i64>>,
+    ) -> Self {
         let mut inner = TreeSASlicer::fast();
         if let Some(s) = score {
             inner.score = s.inner;
@@ -745,6 +758,7 @@ impl PyTreeSASlicer {
         Self {
             inner,
             fixed_slices_labels: fixed_slices.unwrap_or_default(),
+            forbidden_slices_labels: forbidden_slices.unwrap_or_default(),
         }
     }
 
@@ -772,6 +786,12 @@ impl PyTreeSASlicer {
         self.fixed_slices_labels.clone()
     }
 
+    /// Get the forbidden slices (index labels).
+    #[getter]
+    fn forbidden_slices(&self) -> Vec<i64> {
+        self.forbidden_slices_labels.clone()
+    }
+
     /// Get the optimization ratio.
     #[getter]
     fn optimization_ratio(&self) -> f64 {
@@ -788,10 +808,11 @@ impl PyTreeSASlicer {
 
     fn __repr__(&self) -> String {
         format!(
-            "TreeSASlicer(ntrials={}, niters={}, fixed_slices={:?}, score={})",
+            "TreeSASlicer(ntrials={}, niters={}, fixed_slices={:?}, forbidden_slices={:?}, score={})",
             self.inner.ntrials,
             self.inner.niters,
             self.fixed_slices_labels,
+            self.forbidden_slices_labels,
             PyScoreFunction {
                 inner: self.inner.score.clone()
             }
@@ -1186,8 +1207,9 @@ fn uniform_size_dict(ixs: Vec<Vec<i64>>, out: Vec<i64>, size: usize) -> HashMap<
 ///     >>> sliced = slice_code(tree, ixs, sizes, TreeSASlicer(score=ScoreFunction(sc_target=10.0)))
 ///     >>> print(sliced.slicing())  # Indices that will be looped over
 ///
-///     # With fixed slices:
+///     # With fixed or forbidden slices:
 ///     >>> sliced = slice_code(tree, ixs, sizes, TreeSASlicer(fixed_slices=[1, 2]))
+///     >>> sliced = slice_code(tree, ixs, sizes, TreeSASlicer(forbidden_slices=out))
 #[pyfunction]
 #[pyo3(signature = (tree, ixs, sizes, slicer=None))]
 fn slice_code(
@@ -1196,33 +1218,22 @@ fn slice_code(
     sizes: HashMap<i64, usize>,
     slicer: Option<PyTreeSASlicer>,
 ) -> PyResult<PySlicedEinsum> {
-    let config = slicer.unwrap_or_else(|| PyTreeSASlicer::new(10, 10, None, None, 2.0, None));
+    let config = slicer.unwrap_or_else(|| PyTreeSASlicer::new(10, 10, None, None, 2.0, None, None));
 
-    // Build label map from ixs to convert fixed_slices labels to indices
-    let mut all_labels: Vec<i64> = Vec::new();
-    for ix in &ixs {
-        for &l in ix {
-            if !all_labels.contains(&l) {
-                all_labels.push(l);
-            }
-        }
-    }
-    let label_map: HashMap<i64, usize> = all_labels
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| (l, i))
-        .collect();
+    // Share the exact label-to-index mapping with Rust `slice_code` (including
+    // any labels that only appear in the nested tree, e.g. broadcast outputs).
+    let label_map = omeco::slicer::label_index_map(&tree.inner, &ixs);
+    let map_labels = |labels: &[i64]| -> Vec<usize> {
+        labels
+            .iter()
+            .filter_map(|label| label_map.get(label).copied())
+            .collect()
+    };
 
-    // Convert fixed_slices labels to indices
-    let fixed_slices_indices: Vec<usize> = config
-        .fixed_slices_labels
-        .iter()
-        .filter_map(|&label| label_map.get(&label).copied())
-        .collect();
-
-    // Create a modified config with the converted fixed_slices
+    // Create a modified config with the converted fixed/forbidden slices
     let mut inner_config = config.inner.clone();
-    inner_config.fixed_slices = fixed_slices_indices;
+    inner_config.fixed_slices = map_labels(&config.fixed_slices_labels);
+    inner_config.forbidden_slices = map_labels(&config.forbidden_slices_labels);
 
     omeco::slice_code(&tree.inner, &sizes, &inner_config, &ixs)
         .map(|inner| PySlicedEinsum { inner })
