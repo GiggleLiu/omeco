@@ -6,6 +6,17 @@ omeco adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- Added `TreeSASlicer::forbidden_slices` / `with_forbidden_slices` and
+  `Slicer::with_forbidden` / `Slicer::is_forbidden`: labels (same index
+  convention as `fixed_slices`) the slicer must never slice, e.g. output
+  labels. If a label is both fixed and forbidden, the fixed slice wins. If all
+  useful labels are forbidden, `sc_target` may be unmet. `Slicer::new` and
+  `TreeSASlicer::new` are unchanged. **Note:** `TreeSASlicer` gained a public
+  field, so code constructing it with a struct literal (without
+  `..Default::default()`) must add `forbidden_slices`. Python:
+  `TreeSASlicer(..., forbidden_slices=None)`, `TreeSASlicer.fast(forbidden_slices=...)`
+  and a `forbidden_slices` getter.
+
 **Breaking:** `treesa::anneal_surgery_rounds` is removed; use
 `anneal_refine_rounds(seed, code, sizes, config, rounds, &RoundsOptions::default())`
 for identical behavior.

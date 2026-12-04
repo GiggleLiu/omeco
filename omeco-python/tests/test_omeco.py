@@ -985,3 +985,30 @@ def test_treewidth_scales_and_low_complexity():
     comp = tree.complexity(ixs, sizes)
     # A 4x4 grid has small treewidth; space stays modest.
     assert comp.sc <= 8.0
+
+
+# ============== forbidden_slices ==============
+
+
+def test_forbidden_slices_getter_and_default():
+    assert TreeSASlicer().forbidden_slices == []
+    assert TreeSASlicer(forbidden_slices=[3, 4]).forbidden_slices == [3, 4]
+    assert TreeSASlicer.fast(forbidden_slices=[3]).forbidden_slices == [3]
+
+
+def test_forbidden_slices_never_sliced():
+    """An output label that is sliced without restriction is never sliced when forbidden."""
+    ixs = [[0, 1, 2], [2, 3, 4]]
+    out = [0, 1, 3, 4]
+    sizes = uniform_size_dict(ixs, out, 8)
+    tree = optimize_code(ixs, out, sizes, GreedyMethod())
+    score = ScoreFunction(sc_target=11.0)
+
+    free = slice_code(tree, ixs, sizes, TreeSASlicer(ntrials=1, niters=5, score=score))
+    assert any(l in out for l in free.slicing())
+
+    blocked = TreeSASlicer(
+        ntrials=1, niters=5, score=score, forbidden_slices=list(free.slicing())
+    )
+    sliced = slice_code(tree, ixs, sizes, blocked)
+    assert not set(sliced.slicing()) & set(free.slicing())
