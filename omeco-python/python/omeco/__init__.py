@@ -24,8 +24,8 @@ Classes:
 
     TreeSASlicer: Slicing optimizer for reducing space complexity.
         TreeSASlicer(ntrials=10, niters=10, betas=None, fixed_slices=None,
-                     optimization_ratio=2.0, score=None)
-        TreeSASlicer.fast(fixed_slices=None, score=None)
+                     optimization_ratio=2.0, score=None, forbidden_slices=None)
+        TreeSASlicer.fast(fixed_slices=None, score=None, forbidden_slices=None)
 
 Example:
     >>> from omeco import optimize_code, contraction_complexity, TreeSA, ScoreFunction

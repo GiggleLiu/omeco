@@ -10,7 +10,8 @@ use crate::score::ScoreFunction;
 use crate::Label;
 use rand::prelude::*;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Internal helper for managing sliced indices during optimization.
 ///
@@ -21,11 +22,14 @@ pub struct Slicer {
     /// Current log2 sizes (0.0 for sliced indices)
     log2_sizes: Vec<f64>,
     /// Map from sliced index to its original log2 size
-    legs: HashMap<usize, f64>,
+    ///
+    /// A `BTreeMap` so that iteration is in ascending index order, which keeps
+    /// slicing results deterministic.
+    legs: BTreeMap<usize, f64>,
     /// Indices that are fixed and cannot be un-sliced
     fixed_slices: Vec<usize>,
     /// Indices that must never be added by the optimizer
-    forbidden_slices: Vec<usize>,
+    forbidden_slices: HashSet<usize>,
 }
 
 impl Slicer {
@@ -61,9 +65,9 @@ impl Slicer {
     ) -> Self {
         let mut slicer = Self {
             log2_sizes,
-            legs: HashMap::new(),
+            legs: BTreeMap::new(),
             fixed_slices: fixed_slices.clone(),
-            forbidden_slices,
+            forbidden_slices: forbidden_slices.into_iter().collect(),
         };
         // Apply fixed slices (these win over the forbidden set)
         for &idx in &fixed_slices {
@@ -75,6 +79,16 @@ impl Slicer {
     /// Check whether an index is forbidden from being added by the optimizer.
     ///
     /// An index that is also fixed is still sliced (fixed wins).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use omeco::slicer::Slicer;
+    ///
+    /// let slicer = Slicer::with_forbidden(vec![2.0, 3.0], vec![], vec![1]);
+    /// assert!(slicer.is_forbidden(1));
+    /// assert!(!slicer.is_forbidden(0));
+    /// ```
     #[inline]
     pub fn is_forbidden(&self, index: usize) -> bool {
         self.forbidden_slices.contains(&index)
@@ -165,7 +179,8 @@ impl Slicer {
 
     /// Get all sliced indices in a consistent order.
     ///
-    /// Fixed slices are returned first, followed by dynamically chosen slices.
+    /// Fixed slices are returned first (in the caller's order), followed by the
+    /// dynamically chosen slices in ascending index order.
     pub fn get_slices(&self) -> Vec<usize> {
         let mut slices: Vec<usize> = self.fixed_slices.clone();
         for &idx in self.legs.keys() {
@@ -182,7 +197,7 @@ impl Slicer {
         self.legs.contains_key(&index)
     }
 
-    /// Get all non-fixed sliced indices.
+    /// Get all non-fixed sliced indices in ascending index order.
     pub fn non_fixed_slices(&self) -> Vec<usize> {
         self.legs
             .keys()
@@ -223,9 +238,15 @@ pub struct TreeSASlicer {
     pub ntrials: usize,
     /// Iterations per temperature level
     pub niters: usize,
-    /// Fixed slices that must be included
+    /// Fixed slices that must be included.
+    ///
+    /// Values are 0-based internal label indices assigned in deterministic
+    /// first-appearance order across `original_ixs` (followed by any extra
+    /// labels appearing in the tree). Use [`label_index_map`] to translate
+    /// domain labels (`L`) into these indices.
     pub fixed_slices: Vec<usize>,
-    /// Label indices (same convention as `fixed_slices`) that must never be
+    /// Internal label indices (same 0-based convention as [`Self::fixed_slices`];
+    /// use [`label_index_map`] to translate from `L`) that must never be
     /// sliced by the optimizer, e.g. output labels. Default: empty.
     ///
     /// If every label that would reduce the space complexity is forbidden the
@@ -311,13 +332,19 @@ impl TreeSASlicer {
     }
 
     /// Set fixed slices that must be included.
+    ///
+    /// Values are 0-based internal label indices; use [`label_index_map`] to
+    /// map domain labels `L` to these indices.
     pub fn with_fixed_slices(mut self, fixed_slices: Vec<usize>) -> Self {
         self.fixed_slices = fixed_slices;
         self
     }
 
-    /// Set labels (indices) that must never be sliced.
+    /// Set internal label indices that must never be sliced.
     ///
+    /// Values follow the same 0-based first-appearance indexing as
+    /// [`Self::fixed_slices`]; use [`label_index_map`] to translate domain
+    /// labels `L` (such as output labels in `code.iy`) into these indices.
     /// If an index is also in `fixed_slices`, the fixed slice wins. If all
     /// useful labels are forbidden, `sc_target` may be unmet.
     ///
@@ -416,6 +443,9 @@ fn find_best_labels(scs: &[f64], labels: &[Vec<usize>]) -> Vec<usize> {
 }
 
 /// Count occurrences of each label and find the most common one that's not sliced.
+///
+/// Ties are broken deterministically: among labels with equal counts, the
+/// smallest label index wins.
 fn find_best_unsliced_label(best_labels: &[usize], slicer: &Slicer) -> Option<usize> {
     if best_labels.is_empty() {
         return None;
@@ -432,7 +462,7 @@ fn find_best_unsliced_label(best_labels: &[usize], slicer: &Slicer) -> Option<us
     // Find the label with maximum count
     counts
         .into_iter()
-        .max_by_key(|&(_, count)| count)
+        .max_by_key(|&(label, count)| (count, Reverse(label)))
         .map(|(label, _)| label)
 }
 
@@ -461,34 +491,42 @@ fn treesa_slice_trial<R: Rng>(
 
     let mut slicing_loop = 0;
     let mut current_sc = initial_sc;
+    let mut no_candidate_stalls = 0usize;
 
     while slicing_loop < optimization_length || current_sc > config.score.sc_target {
         // Stage 1: Find and add a slice
         let (scs, labels) = tensor_sizes(&tree, slicer.log2_sizes());
         let best_labels = find_best_labels(&scs, &labels);
 
-        if let Some(best_unsliced) = find_best_unsliced_label(&best_labels, &slicer) {
-            if current_sc > config.score.sc_target {
-                // Add a new slice
-                slicer.push(best_unsliced);
-            } else if !slicer.is_empty() {
-                // Try to replace an existing non-fixed slice
-                let non_fixed = slicer.non_fixed_slices();
-                if !non_fixed.is_empty() {
-                    // Find the least useful slice (appears least in best_labels)
-                    let mut min_count = usize::MAX;
-                    let mut worst_slice = non_fixed[0];
-                    for &slice in &non_fixed {
-                        let count = best_labels.iter().filter(|&&l| l == slice).count();
-                        if count < min_count {
-                            min_count = count;
-                            worst_slice = slice;
+        let found_candidate =
+            if let Some(best_unsliced) = find_best_unsliced_label(&best_labels, &slicer) {
+                if current_sc > config.score.sc_target {
+                    // Add a new slice
+                    slicer.push(best_unsliced);
+                } else if !slicer.is_empty() {
+                    // Try to replace an existing non-fixed slice
+                    let non_fixed = slicer.non_fixed_slices();
+                    if !non_fixed.is_empty() {
+                        // Find the least useful slice (appears least in best_labels).
+                        // `non_fixed` is in ascending index order and the comparison
+                        // is strict, so among equal minimum counts the smallest
+                        // label index is removed.
+                        let mut min_count = usize::MAX;
+                        let mut worst_slice = non_fixed[0];
+                        for &slice in &non_fixed {
+                            let count = best_labels.iter().filter(|&&l| l == slice).count();
+                            if count < min_count {
+                                min_count = count;
+                                worst_slice = slice;
+                            }
                         }
+                        slicer.remove(worst_slice);
                     }
-                    slicer.remove(worst_slice);
                 }
-            }
-        }
+                true
+            } else {
+                false
+            };
 
         // Stage 2: Refine tree with SA using current sliced sizes
         tree = optimize_tree_with_slicing(
@@ -503,8 +541,20 @@ fn treesa_slice_trial<R: Rng>(
 
         // Update complexity
         let (_, sc, _) = tree_complexity(&tree, slicer.log2_sizes());
+        if found_candidate || sc < current_sc {
+            no_candidate_stalls = 0;
+        } else {
+            no_candidate_stalls += 1;
+        }
         current_sc = sc;
         slicing_loop += 1;
+
+        // Stop early if no unsliced non-forbidden label remains in the bottleneck
+        // tensors and SA cannot lower space complexity further (for example, when
+        // every bottleneck label is forbidden).
+        if current_sc > config.score.sc_target && no_candidate_stalls >= 2 {
+            break;
+        }
 
         // Safety check to prevent infinite loops
         if slicing_loop > optimization_length + 100 {
@@ -718,10 +768,61 @@ fn get_child_labels<L: Label>(nested: &NestedEinsum<L>, original_ixs: &[Vec<L>])
     }
 }
 
+/// Collect all unique labels in the deterministic order used by [`slice_code`].
+fn collect_all_labels<L: Label>(code: &NestedEinsum<L>, original_ixs: &[Vec<L>]) -> Vec<L> {
+    let mut all_labels: Vec<L> = Vec::new();
+    for ix in original_ixs {
+        for l in ix {
+            if !all_labels.contains(l) {
+                all_labels.push(l.clone());
+            }
+        }
+    }
+    // Also include output/internal labels from the nested einsum
+    add_nested_labels(code, &mut all_labels);
+    all_labels
+}
+
+/// Build the label-to-index map used by [`slice_code`], [`TreeSASlicer::fixed_slices`],
+/// and [`TreeSASlicer::forbidden_slices`].
+///
+/// Indices are 0-based positions in deterministic first-appearance order across
+/// `original_ixs`, followed by any additional labels occurring in `code`
+/// (such as output-only broadcast labels).
+///
+/// # Example
+///
+/// ```rust
+/// use omeco::slicer::label_index_map;
+/// use omeco::{EinCode, GreedyMethod, TreeSASlicer, optimize_code, slice_code, uniform_size_dict};
+///
+/// let code = EinCode::new(vec![vec!['a', 'b'], vec!['b', 'c']], vec!['a', 'c']);
+/// let sizes = uniform_size_dict(&code, 16);
+/// let tree = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
+/// let index_map = label_index_map(&tree, &code.ixs);
+/// let forbidden: Vec<usize> = code
+///     .iy
+///     .iter()
+///     .filter_map(|l| index_map.get(l).copied())
+///     .collect();
+/// let slicer = TreeSASlicer::fast().with_forbidden_slices(forbidden);
+/// let _ = slice_code(&tree, &sizes, &slicer, &code.ixs);
+/// ```
+pub fn label_index_map<L: Label>(
+    code: &NestedEinsum<L>,
+    original_ixs: &[Vec<L>],
+) -> HashMap<L, usize> {
+    let all_labels = collect_all_labels(code, original_ixs);
+    build_label_map(&all_labels)
+}
+
 /// Slice a NestedEinsum to reduce space complexity.
 ///
 /// This is the main entry point for slicing optimization. It takes an already-optimized
 /// contraction tree and finds indices to slice over to reduce memory requirements.
+///
+/// To configure [`TreeSASlicer::fixed_slices`] or [`TreeSASlicer::forbidden_slices`]
+/// from domain labels `L`, translate labels with [`label_index_map`].
 ///
 /// # Arguments
 ///
@@ -766,17 +867,7 @@ pub fn slice_code<L: Label>(
     }
 
     // Build label mapping
-    let mut all_labels: Vec<L> = Vec::new();
-    for ix in original_ixs {
-        for l in ix {
-            if !all_labels.contains(l) {
-                all_labels.push(l.clone());
-            }
-        }
-    }
-    // Also include output labels from the nested einsum
-    add_nested_labels(code, &mut all_labels);
-
+    let all_labels = collect_all_labels(code, original_ixs);
     let label_map = build_label_map(&all_labels);
     let log2_sizes: Vec<f64> = all_labels
         .iter()
@@ -1207,6 +1298,7 @@ mod tests {
         assert_eq!(config.ntrials, 5);
         assert_eq!(config.niters, 8);
         assert_eq!(config.fixed_slices, vec![0, 1]);
+        assert!(config.forbidden_slices.is_empty());
         assert_eq!(config.optimization_ratio, 3.0);
         assert_eq!(config.score.sc_target, 15.0);
     }
@@ -1391,6 +1483,72 @@ mod tests {
         assert!(sliced.is_some());
     }
 
+    // ---- deterministic tie-break ----
+
+    #[test]
+    fn test_find_best_unsliced_label_tie_prefers_smallest() {
+        let slicer = Slicer::new(vec![1.0; 4], vec![]);
+        for _ in 0..50 {
+            assert_eq!(find_best_unsliced_label(&[3, 1, 3, 1, 2], &slicer), Some(1));
+            assert_eq!(find_best_unsliced_label(&[1, 3, 1, 3, 2], &slicer), Some(1));
+            assert_eq!(
+                find_best_unsliced_label(&[3, 1, 2, 3, 1, 2], &slicer),
+                Some(1)
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_best_unsliced_label_skips_sliced() {
+        let mut slicer = Slicer::new(vec![1.0; 4], vec![]);
+        slicer.push(3);
+        for _ in 0..50 {
+            assert_eq!(
+                find_best_unsliced_label(&[3, 3, 3, 2, 1, 2, 1], &slicer),
+                Some(1)
+            );
+        }
+        slicer.push(2);
+        slicer.push(1);
+        assert_eq!(find_best_unsliced_label(&[3, 1, 2], &slicer), None);
+    }
+
+    #[test]
+    fn test_slicer_slices_ascending_order() {
+        let mut slicer = Slicer::new(vec![1.0; 10], vec![7, 3]);
+        slicer.push(5);
+        slicer.push(2);
+        slicer.push(9);
+        assert_eq!(slicer.get_slices(), vec![7, 3, 2, 5, 9]);
+        assert_eq!(slicer.non_fixed_slices(), vec![2, 5, 9]);
+    }
+
+    #[test]
+    fn test_slice_code_is_deterministic_with_ties() {
+        // Ring of 6 identical bonds produces tied label counts and, with
+        // optimization_ratio = 3.0, also exercises the slice-removal tie-break.
+        let n = 6;
+        let ixs: Vec<Vec<usize>> = (0..n).map(|i| vec![i, (i + 1) % n]).collect();
+        let code = EinCode::new(ixs.clone(), vec![]);
+        let sizes: HashMap<usize, usize> = (0..n).map(|i| (i, 4)).collect();
+        let optimized = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
+        let config = TreeSASlicer::fast()
+            .with_ntrials(4)
+            .with_sc_target(2.0)
+            .with_niters(2)
+            .with_optimization_ratio(3.0);
+
+        let first = slice_code(&optimized, &sizes, &config, &ixs).unwrap();
+        assert!(!first.slicing.is_empty());
+        assert!(sliced_complexity(&first, &sizes, &ixs).sc <= 2.0);
+        assert!(first.slicing.windows(2).all(|w| w[0] < w[1]));
+        for _ in 0..20 {
+            let again = slice_code(&optimized, &sizes, &config, &ixs).unwrap();
+            assert_eq!(again.slicing, first.slicing);
+            assert_eq!(again.eins, first.eins);
+        }
+    }
+
     // ---- forbidden slices ----
 
     /// Two big tensors sharing a small label `k`; labels a,b,c,d are all
@@ -1406,21 +1564,33 @@ mod tests {
     }
 
     #[test]
+    fn test_label_index_map_includes_nested_output_labels() {
+        let code = EinCode::new(vec![vec![50usize, 10], vec![10, 30]], vec![50, 30, 99]);
+        let mut sizes = HashMap::new();
+        for l in [50, 10, 30, 99] {
+            sizes.insert(l, 8);
+        }
+        let optimized = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
+        let map = label_index_map(&optimized, &code.ixs);
+        assert_eq!(map.get(&50), Some(&0));
+        assert_eq!(map.get(&10), Some(&1));
+        assert_eq!(map.get(&30), Some(&2));
+        assert_eq!(map.get(&99), Some(&3));
+    }
+
+    #[test]
     fn test_forbidden_motivating_output_label() {
         let (code, sizes) = forbidden_net();
         let optimized = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
         let base = TreeSASlicer::fast().with_ntrials(1).with_sc_target(11.0);
 
-        // Unrestricted: the slicer cuts one output label. Which one among the
-        // equally good a/b/c/d depends on the HashMap tie-break, so read it back.
+        // Unrestricted: the slicer cuts one output label (deterministic tie-break
+        // picks 'a', index 0).
         let free = slice_code(&optimized, &sizes, &base, &code.ixs).unwrap();
-        assert_eq!(free.slicing.len(), 1);
+        assert_eq!(free.slicing, vec!['a']);
+        let index_map = label_index_map(&optimized, &code.ixs);
         let picked = free.slicing[0];
-        let picked_idx = ['a', 'b', 'k', 'c', 'd']
-            .iter()
-            .position(|&l| l == picked)
-            .unwrap();
-        assert!(code.iy.contains(&picked));
+        let picked_idx = index_map[&picked];
 
         // Forbid exactly that label: it never appears, another output label is used.
         let config = base.clone().with_forbidden_slices(vec![picked_idx]);
@@ -1436,19 +1606,55 @@ mod tests {
     fn test_forbidden_all_candidates_terminates() {
         let (code, sizes) = forbidden_net();
         let optimized = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
-        // Forbid every output label; only `k` (index 2) remains and cannot
-        // bring sc below the target.
+        // Forbid every output label in the 2^12 root tensor; `k` (index 2) is not
+        // in the bottleneck tensor, so no label is sliced and the target is unmet.
+        let index_map = label_index_map(&optimized, &code.ixs);
+        let forbidden: Vec<usize> = code.iy.iter().map(|l| index_map[l]).collect();
         let config = TreeSASlicer::fast()
             .with_ntrials(1)
             .with_sc_target(5.0)
-            .with_forbidden_slices(vec![0, 1, 3, 4]);
+            .with_forbidden_slices(forbidden);
         let sliced = slice_code(&optimized, &sizes, &config, &code.ixs).unwrap();
-        for l in ['a', 'b', 'c', 'd'] {
-            assert!(!sliced.slicing.contains(&l));
-        }
+        assert!(sliced.slicing.is_empty());
         assert_eq!(sliced.eins.leaf_count(), 2);
         // Target is unmet.
         assert!(sliced_complexity(&sliced, &sizes, &code.ixs).sc > 5.0);
+    }
+
+    #[test]
+    fn test_forbidden_output_labels_forces_internal_bond_multitrial() {
+        // 4-tensor open cycle with 4 output labels (10, 20, 30, 40) and 4 internal
+        // bonds (100, 101, 102, 103). Intermediate tensors carry 3-4 labels while
+        // the output has 4 labels of smaller extent, so forbidding all output labels
+        // forces slicing internal bonds and still meets the space target.
+        let ixs = vec![
+            vec![10usize, 100, 103],
+            vec![20, 100, 101],
+            vec![30, 101, 102],
+            vec![40, 102, 103],
+        ];
+        let iy = vec![10, 20, 30, 40];
+        let code = EinCode::new(ixs.clone(), iy.clone());
+        let mut sizes = HashMap::new();
+        for l in &iy {
+            sizes.insert(*l, 2); // log2 = 1 -> output SC = 4
+        }
+        for l in [100, 101, 102, 103] {
+            sizes.insert(l, 16); // log2 = 4 -> internal intermediate SC > 6
+        }
+        let optimized = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
+        let index_map = label_index_map(&optimized, &ixs);
+        let forbidden: Vec<usize> = iy.iter().map(|l| index_map[l]).collect();
+        let config = TreeSASlicer::fast()
+            .with_ntrials(2)
+            .with_sc_target(6.0)
+            .with_forbidden_slices(forbidden);
+        let sliced = slice_code(&optimized, &sizes, &config, &ixs).unwrap();
+        assert!(!sliced.slicing.is_empty());
+        for out_label in &iy {
+            assert!(!sliced.slicing.contains(out_label));
+        }
+        assert!(sliced_complexity(&sliced, &sizes, &ixs).sc <= 6.0);
     }
 
     #[test]
@@ -1477,20 +1683,25 @@ mod tests {
 
     #[test]
     fn test_forbidden_fixed_overlap_fixed_wins() {
-        let slicer = Slicer::with_forbidden(vec![1.0, 2.0, 3.0], vec![1], vec![1]);
+        let mut slicer = Slicer::with_forbidden(vec![1.0, 2.0, 3.0], vec![1], vec![1]);
+        assert!(slicer.is_forbidden(1));
         assert!(slicer.is_sliced(1));
+        assert!(!slicer.remove(1));
         assert_eq!(slicer.log2_sizes()[1], 0.0);
         assert_eq!(slicer.get_slices(), vec![1]);
 
         let (code, sizes) = forbidden_net();
         let optimized = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
+        // After fixing 'c' (index 3), initial SC is 9.0 > 8.0, so the slicing loop
+        // runs and must keep 'c' sliced while adding another non-forbidden slice.
         let config = TreeSASlicer::fast()
             .with_ntrials(1)
-            .with_sc_target(30.0)
+            .with_sc_target(8.0)
             .with_fixed_slices(vec![3])
             .with_forbidden_slices(vec![3]);
         let sliced = slice_code(&optimized, &sizes, &config, &code.ixs).unwrap();
         assert!(sliced.slicing.contains(&'c'));
+        assert!(sliced_complexity(&sliced, &sizes, &code.ixs).sc <= 8.0);
     }
 
     #[test]

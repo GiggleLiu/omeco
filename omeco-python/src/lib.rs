@@ -1207,8 +1207,9 @@ fn uniform_size_dict(ixs: Vec<Vec<i64>>, out: Vec<i64>, size: usize) -> HashMap<
 ///     >>> sliced = slice_code(tree, ixs, sizes, TreeSASlicer(score=ScoreFunction(sc_target=10.0)))
 ///     >>> print(sliced.slicing())  # Indices that will be looped over
 ///
-///     # With fixed slices:
+///     # With fixed or forbidden slices:
 ///     >>> sliced = slice_code(tree, ixs, sizes, TreeSASlicer(fixed_slices=[1, 2]))
+///     >>> sliced = slice_code(tree, ixs, sizes, TreeSASlicer(forbidden_slices=out))
 #[pyfunction]
 #[pyo3(signature = (tree, ixs, sizes, slicer=None))]
 fn slice_code(
@@ -1219,39 +1220,20 @@ fn slice_code(
 ) -> PyResult<PySlicedEinsum> {
     let config = slicer.unwrap_or_else(|| PyTreeSASlicer::new(10, 10, None, None, 2.0, None, None));
 
-    // Build label map from ixs to convert fixed_slices labels to indices
-    let mut all_labels: Vec<i64> = Vec::new();
-    for ix in &ixs {
-        for &l in ix {
-            if !all_labels.contains(&l) {
-                all_labels.push(l);
-            }
-        }
-    }
-    let label_map: HashMap<i64, usize> = all_labels
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| (l, i))
-        .collect();
-
-    // Convert fixed_slices labels to indices
-    let fixed_slices_indices: Vec<usize> = config
-        .fixed_slices_labels
-        .iter()
-        .filter_map(|&label| label_map.get(&label).copied())
-        .collect();
-
-    // Convert forbidden_slices labels to indices
-    let forbidden_slices_indices: Vec<usize> = config
-        .forbidden_slices_labels
-        .iter()
-        .filter_map(|&label| label_map.get(&label).copied())
-        .collect();
+    // Share the exact label-to-index mapping with Rust `slice_code` (including
+    // any labels that only appear in the nested tree, e.g. broadcast outputs).
+    let label_map = omeco::slicer::label_index_map(&tree.inner, &ixs);
+    let map_labels = |labels: &[i64]| -> Vec<usize> {
+        labels
+            .iter()
+            .filter_map(|label| label_map.get(label).copied())
+            .collect()
+    };
 
     // Create a modified config with the converted fixed/forbidden slices
     let mut inner_config = config.inner.clone();
-    inner_config.fixed_slices = fixed_slices_indices;
-    inner_config.forbidden_slices = forbidden_slices_indices;
+    inner_config.fixed_slices = map_labels(&config.fixed_slices_labels);
+    inner_config.forbidden_slices = map_labels(&config.forbidden_slices_labels);
 
     omeco::slice_code(&tree.inner, &sizes, &inner_config, &ixs)
         .map(|inner| PySlicedEinsum { inner })

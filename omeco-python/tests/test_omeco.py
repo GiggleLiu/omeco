@@ -992,23 +992,74 @@ def test_treewidth_scales_and_low_complexity():
 
 def test_forbidden_slices_getter_and_default():
     assert TreeSASlicer().forbidden_slices == []
-    assert TreeSASlicer(forbidden_slices=[3, 4]).forbidden_slices == [3, 4]
+    slicer = TreeSASlicer(forbidden_slices=[3, 4])
+    assert slicer.forbidden_slices == [3, 4]
+    assert "forbidden_slices=[3, 4]" in repr(slicer)
     assert TreeSASlicer.fast(forbidden_slices=[3]).forbidden_slices == [3]
 
 
 def test_forbidden_slices_never_sliced():
     """An output label that is sliced without restriction is never sliced when forbidden."""
-    ixs = [[0, 1, 2], [2, 3, 4]]
-    out = [0, 1, 3, 4]
+    # Non-contiguous, non-monotonic labels so identity mapping cannot hide translation bugs.
+    ixs = [[50, 10, 99], [99, 30, 20]]
+    out = [50, 10, 30, 20]
     sizes = uniform_size_dict(ixs, out, 8)
     tree = optimize_code(ixs, out, sizes, GreedyMethod())
     score = ScoreFunction(sc_target=11.0)
 
     free = slice_code(tree, ixs, sizes, TreeSASlicer(ntrials=1, niters=5, score=score))
-    assert any(l in out for l in free.slicing())
+    assert len(free.slicing()) == 1
+    assert free.slicing()[0] in out
 
     blocked = TreeSASlicer(
         ntrials=1, niters=5, score=score, forbidden_slices=list(free.slicing())
     )
     sliced = slice_code(tree, ixs, sizes, blocked)
-    assert not set(sliced.slicing()) & set(free.slicing())
+    assert len(sliced.slicing()) == 1
+    assert not (set(sliced.slicing()) & set(free.slicing()))
+    assert sliced.complexity(ixs, sizes).sc <= 11.0
+
+    # Also verify TreeSASlicer.fast(forbidden_slices=...) end-to-end.
+    fast_sliced = slice_code(
+        tree,
+        ixs,
+        sizes,
+        TreeSASlicer.fast(score=score, forbidden_slices=list(free.slicing())),
+    )
+    assert len(fast_sliced.slicing()) == 1
+    assert not (set(fast_sliced.slicing()) & set(free.slicing()))
+    assert fast_sliced.complexity(ixs, sizes).sc <= 11.0
+
+
+def test_forbidden_slices_fixed_wins_and_broadcast_output_label():
+    """Fixed slices win on overlap, and output-only broadcast labels can be forbidden."""
+    ixs = [[50, 10, 99], [99, 30, 20]]
+    out = [50, 10, 30, 20]
+    sizes = uniform_size_dict(ixs, out, 8)
+    tree = optimize_code(ixs, out, sizes, GreedyMethod())
+
+    overlap = TreeSASlicer.fast(
+        fixed_slices=[30],
+        forbidden_slices=[30],
+        score=ScoreFunction(sc_target=8.0),
+    )
+    sliced = slice_code(tree, ixs, sizes, overlap)
+    assert 30 in sliced.slicing()
+    assert sliced.complexity(ixs, sizes).sc <= 8.0
+
+    # Output-only broadcast label (77) does not appear in `ixs`, only in `out`.
+    b_ixs = [[10, 20], [20, 30]]
+    b_out = [10, 30, 77]
+    b_sizes = {10: 8, 20: 8, 30: 8, 77: 64}
+    b_tree = optimize_code(b_ixs, b_out, b_sizes, GreedyMethod())
+    b_sliced = slice_code(
+        b_tree,
+        b_ixs,
+        b_sizes,
+        TreeSASlicer.fast(
+            score=ScoreFunction(sc_target=10.0),
+            forbidden_slices=[77],
+        ),
+    )
+    assert 77 not in b_sliced.slicing()
+    assert b_sliced.complexity(b_ixs, b_sizes).sc <= 10.0
