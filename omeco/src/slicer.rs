@@ -10,7 +10,8 @@ use crate::score::ScoreFunction;
 use crate::Label;
 use rand::prelude::*;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 
 /// Internal helper for managing sliced indices during optimization.
 ///
@@ -21,7 +22,10 @@ pub struct Slicer {
     /// Current log2 sizes (0.0 for sliced indices)
     log2_sizes: Vec<f64>,
     /// Map from sliced index to its original log2 size
-    legs: HashMap<usize, f64>,
+    ///
+    /// A `BTreeMap` so that iteration is in ascending index order, which keeps
+    /// slicing results deterministic.
+    legs: BTreeMap<usize, f64>,
     /// Indices that are fixed and cannot be un-sliced
     fixed_slices: Vec<usize>,
 }
@@ -31,7 +35,7 @@ impl Slicer {
     pub fn new(log2_sizes: Vec<f64>, fixed_slices: Vec<usize>) -> Self {
         let mut slicer = Self {
             log2_sizes,
-            legs: HashMap::new(),
+            legs: BTreeMap::new(),
             fixed_slices: fixed_slices.clone(),
         };
         // Apply fixed slices
@@ -114,7 +118,8 @@ impl Slicer {
 
     /// Get all sliced indices in a consistent order.
     ///
-    /// Fixed slices are returned first, followed by dynamically chosen slices.
+    /// Fixed slices are returned first (in the caller's order), followed by the
+    /// dynamically chosen slices in ascending index order.
     pub fn get_slices(&self) -> Vec<usize> {
         let mut slices: Vec<usize> = self.fixed_slices.clone();
         for &idx in self.legs.keys() {
@@ -131,7 +136,7 @@ impl Slicer {
         self.legs.contains_key(&index)
     }
 
-    /// Get all non-fixed sliced indices.
+    /// Get all non-fixed sliced indices in ascending index order.
     pub fn non_fixed_slices(&self) -> Vec<usize> {
         self.legs
             .keys()
@@ -338,6 +343,9 @@ fn find_best_labels(scs: &[f64], labels: &[Vec<usize>]) -> Vec<usize> {
 }
 
 /// Count occurrences of each label and find the most common one that's not sliced.
+///
+/// Ties are broken deterministically: among labels with equal counts, the
+/// smallest label index wins.
 fn find_best_unsliced_label(best_labels: &[usize], slicer: &Slicer) -> Option<usize> {
     if best_labels.is_empty() {
         return None;
@@ -354,7 +362,7 @@ fn find_best_unsliced_label(best_labels: &[usize], slicer: &Slicer) -> Option<us
     // Find the label with maximum count
     counts
         .into_iter()
-        .max_by_key(|&(_, count)| count)
+        .max_by_key(|&(label, count)| (count, Reverse(label)))
         .map(|(label, _)| label)
 }
 
@@ -393,7 +401,10 @@ fn treesa_slice_trial<R: Rng>(
                 // Try to replace an existing non-fixed slice
                 let non_fixed = slicer.non_fixed_slices();
                 if !non_fixed.is_empty() {
-                    // Find the least useful slice (appears least in best_labels)
+                    // Find the least useful slice (appears least in best_labels).
+                    // `non_fixed` is in ascending index order and the comparison
+                    // is strict, so among equal minimum counts the smallest
+                    // label index is removed.
                     let mut min_count = usize::MAX;
                     let mut worst_slice = non_fixed[0];
                     for &slice in &non_fixed {
@@ -1307,5 +1318,69 @@ mod tests {
         let sliced = slice_code(&optimized, &sizes, &config, &code.ixs);
 
         assert!(sliced.is_some());
+    }
+
+    #[test]
+    fn test_find_best_unsliced_label_tie_prefers_smallest() {
+        let slicer = Slicer::new(vec![1.0; 4], vec![]);
+        for _ in 0..50 {
+            assert_eq!(find_best_unsliced_label(&[3, 1, 3, 1, 2], &slicer), Some(1));
+            assert_eq!(find_best_unsliced_label(&[1, 3, 1, 3, 2], &slicer), Some(1));
+            assert_eq!(
+                find_best_unsliced_label(&[3, 1, 2, 3, 1, 2], &slicer),
+                Some(1)
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_best_unsliced_label_skips_sliced() {
+        let mut slicer = Slicer::new(vec![1.0; 4], vec![]);
+        slicer.push(3);
+        for _ in 0..50 {
+            assert_eq!(
+                find_best_unsliced_label(&[3, 3, 3, 2, 1, 2, 1], &slicer),
+                Some(1)
+            );
+        }
+        slicer.push(2);
+        slicer.push(1);
+        assert_eq!(find_best_unsliced_label(&[3, 1, 2], &slicer), None);
+    }
+
+    #[test]
+    fn test_slicer_slices_ascending_order() {
+        let mut slicer = Slicer::new(vec![1.0; 10], vec![7, 3]);
+        slicer.push(5);
+        slicer.push(2);
+        slicer.push(9);
+        assert_eq!(slicer.get_slices(), vec![7, 3, 2, 5, 9]);
+        assert_eq!(slicer.non_fixed_slices(), vec![2, 5, 9]);
+    }
+
+    #[test]
+    fn test_slice_code_is_deterministic_with_ties() {
+        // Ring of 6 identical bonds produces tied label counts and, with
+        // optimization_ratio = 3.0, also exercises the slice-removal tie-break.
+        let n = 6;
+        let ixs: Vec<Vec<usize>> = (0..n).map(|i| vec![i, (i + 1) % n]).collect();
+        let code = EinCode::new(ixs.clone(), vec![]);
+        let sizes: HashMap<usize, usize> = (0..n).map(|i| (i, 4)).collect();
+        let optimized = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
+        let config = TreeSASlicer::fast()
+            .with_ntrials(4)
+            .with_sc_target(2.0)
+            .with_niters(2)
+            .with_optimization_ratio(3.0);
+
+        let first = slice_code(&optimized, &sizes, &config, &ixs).unwrap();
+        assert!(!first.slicing.is_empty());
+        assert!(sliced_complexity(&first, &sizes, &ixs).sc <= 2.0);
+        assert!(first.slicing.windows(2).all(|w| w[0] < w[1]));
+        for _ in 0..20 {
+            let again = slice_code(&optimized, &sizes, &config, &ixs).unwrap();
+            assert_eq!(again.slicing, first.slicing);
+            assert_eq!(again.eins, first.eins);
+        }
     }
 }
