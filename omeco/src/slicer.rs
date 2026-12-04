@@ -1325,6 +1325,11 @@ mod tests {
         let slicer = Slicer::new(vec![1.0; 4], vec![]);
         for _ in 0..50 {
             assert_eq!(find_best_unsliced_label(&[3, 1, 3, 1, 2], &slicer), Some(1));
+            assert_eq!(find_best_unsliced_label(&[1, 3, 1, 3, 2], &slicer), Some(1));
+            assert_eq!(
+                find_best_unsliced_label(&[3, 1, 2, 3, 1, 2], &slicer),
+                Some(1)
+            );
         }
     }
 
@@ -1334,8 +1339,8 @@ mod tests {
         slicer.push(3);
         for _ in 0..50 {
             assert_eq!(
-                find_best_unsliced_label(&[3, 3, 3, 1, 2, 2], &slicer),
-                Some(2)
+                find_best_unsliced_label(&[3, 3, 3, 2, 1, 2, 1], &slicer),
+                Some(1)
             );
         }
         slicer.push(2);
@@ -1345,26 +1350,33 @@ mod tests {
 
     #[test]
     fn test_slicer_slices_ascending_order() {
-        let mut slicer = Slicer::new(vec![1.0; 10], vec![7]);
+        let mut slicer = Slicer::new(vec![1.0; 10], vec![7, 3]);
         slicer.push(5);
         slicer.push(2);
         slicer.push(9);
-        assert_eq!(slicer.get_slices(), vec![7, 2, 5, 9]);
+        assert_eq!(slicer.get_slices(), vec![7, 3, 2, 5, 9]);
         assert_eq!(slicer.non_fixed_slices(), vec![2, 5, 9]);
     }
 
     #[test]
     fn test_slice_code_is_deterministic_with_ties() {
-        // Ring of 6 identical bonds: every label ties.
+        // Ring of 6 identical bonds produces tied label counts and, with
+        // optimization_ratio = 3.0, also exercises the slice-removal tie-break.
         let n = 6;
         let ixs: Vec<Vec<usize>> = (0..n).map(|i| vec![i, (i + 1) % n]).collect();
         let code = EinCode::new(ixs.clone(), vec![]);
         let sizes: HashMap<usize, usize> = (0..n).map(|i| (i, 4)).collect();
         let optimized = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
-        let config = TreeSASlicer::fast().with_sc_target(2.0).with_niters(2);
+        let config = TreeSASlicer::fast()
+            .with_ntrials(4)
+            .with_sc_target(2.0)
+            .with_niters(2)
+            .with_optimization_ratio(3.0);
 
         let first = slice_code(&optimized, &sizes, &config, &ixs).unwrap();
         assert!(!first.slicing.is_empty());
+        assert!(sliced_complexity(&first, &sizes, &ixs).sc <= 2.0);
+        assert!(first.slicing.windows(2).all(|w| w[0] < w[1]));
         for _ in 0..20 {
             let again = slice_code(&optimized, &sizes, &config, &ixs).unwrap();
             assert_eq!(again.slicing, first.slicing);
