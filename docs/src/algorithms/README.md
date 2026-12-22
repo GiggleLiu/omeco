@@ -40,6 +40,7 @@ omeco provides four optimization algorithms with different speed-quality trade-o
 - [Exhaustive Search](./exhaustive-search.md) - Exact dynamic programming for small networks
 - [TreeSA](./tree-sa.md) - Simulated annealing for quality
 - [Treewidth](./treewidth.md) - Scalable elimination-order heuristic
+- [Simplification and Warm-Start](./simplification-warm-start.md) - Optional pre-pass and warm-start utilities
 - [Algorithm Comparison](./comparison.md) - Detailed benchmarks
 
 ## Next Steps

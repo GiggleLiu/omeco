@@ -25,7 +25,7 @@ Optimize tensor contraction order.
 - `ixs`: List of index lists for each tensor (e.g., `[[0, 1], [1, 2]]`)
 - `out`: Output indices (e.g., `[0, 2]`)
 - `sizes`: Dictionary mapping indices to dimensions (e.g., `{0: 10, 1: 20, 2: 10}`)
-- `optimizer`: Optimizer instance (`GreedyMethod`, `ExhaustiveSearch`, or `TreeSA`; default: `GreedyMethod()`)
+- `optimizer`: Optimizer instance (`GreedyMethod`, `ExhaustiveSearch`, `TreeSA`, or `Treewidth`; default: `GreedyMethod()`)
 
 **Returns**: `NestedEinsum` representing the optimized contraction tree
 

@@ -24,13 +24,12 @@ Originated as a port of [OMEinsumContractionOrders.jl](https://github.com/Tensor
 
 When contracting multiple tensors together, the order of contractions significantly affects computational cost. Finding the optimal contraction order is NP-complete, but good heuristics can find near-optimal solutions quickly.
 
-**Performance.** On the same-server certified benchmark at matched 90 s budgets, OMECO beats [cotengra](https://github.com/jcmgray/cotengra)'s hyper-optimizer on every tested instance — `tc` 36.96 vs 69.04 on the king graph, 47.40 vs 54.03 on surface code `d=21`, 59.91 vs 66.03 on 53-qubit Sycamore (lower `tc` = fewer flops; details in [Benchmarks](#benchmarks)). The reference [Julia implementation](https://github.com/TensorBFS/OMEinsumContractionOrders.jl) wins its matched rows too (39.22 vs 69.04 on the king graph).
-
 This library provides:
 
 - **GreedyMethod**: Fast O(n² log n) greedy algorithm for contraction order
 - **ExhaustiveSearch**: Exact dynamic programming for small contraction networks
 - **TreeSA**: Simulated annealing for higher quality contraction orders
+- **Treewidth**: Scalable treewidth-heuristic elimination-order optimizer
 - **TreeSASlicer**: Automatic slicing optimization to reduce memory usage
 
 ## Installation
@@ -52,12 +51,8 @@ omeco = "0.2"
 
 ## Python Quick Start
 
-`TreeSA()` runs the full default pipeline (simplify, anneal, splice) with no
-tuning required. Give it a positive `surgery_iters` to run that many extra,
-deterministic surgery and cold span-gated fine-tuning rounds for a result
-that's never worse — see the
-[Default Pipeline](https://GiggleLiu.github.io/omeco/algorithms/default-pipeline.html)
-page for what each stage does and when surgery helps:
+`TreeSA()` runs simulated annealing over contraction trees with no tuning
+required:
 
 ```python
 from omeco import optimize_code, contraction_complexity, TreeSA
@@ -66,9 +61,7 @@ ixs = [[0, 1], [1, 2], [2, 3]]
 out = [0, 3]
 sizes = {0: 100, 1: 200, 2: 50, 3: 100}
 
-tree = optimize_code(ixs, out, sizes, TreeSA())        # full default pipeline
-better = optimize_code(ixs, out, sizes, TreeSA(surgery_iters=3))  # + 3 anneal-surgery rounds
-mixed = optimize_code(ixs, out, sizes, TreeSA(surgery_probability=0.001))  # 0.1% surgery updates
+tree = optimize_code(ixs, out, sizes, TreeSA())
 print(contraction_complexity(tree, ixs, sizes))
 ```
 
@@ -106,12 +99,7 @@ sliced_tree_dict = sliced.to_dict()  # Dict for the optimized sliced tree
 
 ## Rust Quick Start
 
-`TreeSA::default()` runs the full default pipeline (simplify, anneal,
-splice) with no tuning required. Chain `.with_surgery_iters(3)` to run that
-many extra, deterministic surgery and cold span-gated fine-tuning rounds for a
-result that's never worse — see the
-[Default Pipeline](https://GiggleLiu.github.io/omeco/algorithms/default-pipeline.html)
-page for what each stage does and when surgery helps:
+`TreeSA::default()` runs simulated annealing with no tuning required:
 
 ```rust
 use omeco::{EinCode, TreeSA, optimize_code, contraction_complexity};
@@ -127,16 +115,7 @@ sizes.insert('j', 200);
 sizes.insert('k', 50);
 sizes.insert('l', 100);
 
-// full default pipeline
 let tree = optimize_code(&code, &sizes, &TreeSA::default()).unwrap();
-// + 3 anneal-surgery rounds
-let better = optimize_code(&code, &sizes, &TreeSA::default().with_surgery_iters(3)).unwrap();
-// replace 0.1% of local sweeps with same-temperature surgery updates
-let mixed = optimize_code(
-    &code,
-    &sizes,
-    &TreeSA::default().with_surgery_probability(0.001),
-).unwrap();
 let complexity = contraction_complexity(&tree, &sizes, &code.ixs);
 println!("Time: 2^{:.2}, Space: 2^{:.2}", complexity.tc, complexity.sc);
 ```
@@ -181,8 +160,8 @@ println!("Sliced space complexity: 2^{:.2}", sliced_comp.sc);
 ## Additional Resources
 
 - **Examples**: See [`examples/`](examples/) for complete working examples
-- **Troubleshooting**: See the [troubleshooting guide](https://gigglueliu.github.io/omeco/troubleshooting.html)
-- **API Reference**: [Python & Rust API docs](https://gigglueliu.github.io/omeco/api-reference.html)
+- **Troubleshooting**: See the [troubleshooting guide](https://GiggleLiu.github.io/omeco/troubleshooting.html)
+- **API Reference**: [Python & Rust API docs](https://GiggleLiu.github.io/omeco/api-reference.html)
 
 ## Algorithms
 
@@ -262,8 +241,25 @@ let result = optimize_code(&code, &sizes, &custom);
 - `ntrials`: Number of parallel trials (uses rayon)
 - `niters`: Iterations per temperature level
 - `score`: Scoring function with complexity weights
-- `surgery_probability`: Probability that a local sweep is replaced by one
-  global waist update at the current inverse temperature (`0.0` by default)
+
+### Treewidth
+
+Scalable elimination-order heuristic (`Treewidth`, weighted min-degree by
+default). It contracts each tensor's private legs locally and returns a valid
+contraction tree, so it handles networks far larger than TreeSA:
+
+```rust
+use omeco::{EinCode, Treewidth, optimize_code, contraction_complexity};
+
+let code = EinCode::new(
+    vec![vec!['a', 'b'], vec!['b', 'c'], vec!['c', 'd']],
+    vec!['a', 'd']
+);
+let sizes = omeco::uniform_size_dict(&code, 10);
+
+let tree = optimize_code(&code, &sizes, &Treewidth::default()).unwrap();
+println!("Time: 2^{:.2}", contraction_complexity(&tree, &sizes, &code.ixs).tc);
+```
 
 ## Complexity Metrics
 
@@ -417,23 +413,6 @@ We benchmark TreeSA performance by comparing the Rust implementation against the
 - Rust TreeSA produces **equivalent tc values** as Julia on all tested problems (within stochastic variation)
 - Rust is **1.2-1.4x faster than Julia on large graphs** (reg3_100, reg3_250) using bitset optimization
 - The `reg3_250` benchmark shows TreeSA reduces tc from ~70 (greedy) to ~46, a **34% improvement**
-
-### Cotengra comparison
-
-Same-server, matched 90 s budgets. The cotengra column is the median of three single-threaded runs of its hyper-optimizer + subtree SA (protocol-matched, so its parallel sampling is starved).
-
-| Instance | OMECO tc | Julia ≤90 s tc | cotengra tc |
-|----------|----------|----------------|-------------|
-| sycamore_53_20_0 | **59.91** | 64.49 | 66.03 |
-| surfacecode_d21 | **47.40** | 48.98 | 54.03 |
-| ksg | **36.96** | 39.22 | 69.04 |
-| dbn_13 | 29.00 | **28.03** | 41.15 |
-| qft_27 | **29.61** | 29.62 | 31.45 |
-
-**Key observations:**
-- OMECO beats cotengra on all five instances, up to **32 bits** on the king graph (≈4×10⁹× fewer flops)
-- The Julia suite beats cotengra on its matched rows too (up to 30 bits on the king graph)
-- On `dbn_13` the Julia treewidth back-end wins outright (28.03, instantly)
 
 To run the benchmarks yourself:
 

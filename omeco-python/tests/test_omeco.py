@@ -6,11 +6,13 @@ from omeco import (
     ExhaustiveSearch,
     TreeSA,
     TreeSASlicer,
+    Treewidth,
     ScoreFunction,
     optimize_code,
     optimize_exhaustive,
     slice_code,
     SlicedEinsum,
+    simplify_then_optimize,
     uniform_size_dict,
 )
 
@@ -479,36 +481,46 @@ def test_treesa_default_beta_schedule_matches_rust():
 
 
 def test_treesa_repr():
-    """__repr__ must surface every pipeline/update-rule knob."""
-    opt = TreeSA(
-        ntrials=3,
-        niters=15,
-        preprocess=False,
-        surgery_iters=7,
-        surgery_probability=0.001,
-    )
+    """__repr__ surfaces the constructor arguments it reports."""
+    opt = TreeSA(ntrials=3, niters=15)
     repr_str = repr(opt)
     assert "TreeSA" in repr_str
     assert "ntrials=3" in repr_str
     assert "niters=15" in repr_str
-    assert "preprocess=False" in repr_str
-    assert "surgery_iters=7" in repr_str
-    assert "surgery_probability=0.001" in repr_str
 
 
-def test_treesa_surgery_iters_getter_and_default():
-    """surgery_iters defaults to 0 and round-trips through the constructor."""
-    assert TreeSA().surgery_iters == 0
-    assert TreeSA(surgery_iters=7).surgery_iters == 7
+def test_treesa_rejects_removed_pipeline_kwargs():
+    """Removed pipeline knobs must not be silently accepted."""
+    for kwarg in ("preprocess", "surgery_iters", "surgery_probability"):
+        with pytest.raises(TypeError):
+            TreeSA(**{kwarg: 1})
 
 
-def test_treesa_surgery_probability_getter_and_validation():
-    """The update-rule probability defaults off and rejects invalid values."""
-    assert TreeSA().surgery_probability == 0.0
-    assert TreeSA(surgery_probability=0.001).surgery_probability == 0.001
-    for probability in (-0.01, 1.01, float("nan"), float("inf")):
-        with pytest.raises(ValueError, match="finite and in \\[0, 1\\]"):
-            TreeSA(surgery_probability=probability)
+CHAIN_IXS = [[0, 1], [1, 2], [2, 3], [3, 4]]
+CHAIN_OUT = [0, 4]
+CHAIN_SIZES = {i: 2 for i in range(5)}
+
+
+def test_simplify_then_optimize_collapses_chain():
+    tree, report = simplify_then_optimize(CHAIN_IXS, CHAIN_OUT, CHAIN_SIZES, GreedyMethod())
+    assert tree.leaf_count() == 4
+    assert report.n_original == 4
+    assert report.n_reduced == 1
+    assert report.shrink == pytest.approx(0.75)
+
+
+def test_simplify_then_optimize_accepts_every_optimizer():
+    for optimizer in (
+        GreedyMethod(),
+        TreeSA(ntrials=1, niters=5),
+        Treewidth(),
+        ExhaustiveSearch(),
+    ):
+        tree, report = simplify_then_optimize(
+            CHAIN_IXS, CHAIN_OUT, CHAIN_SIZES, optimizer
+        )
+        assert tree.leaf_count() == 4
+        assert report.n_reduced < report.n_original
 
 
 # ============== New tests for TreeSASlicer constructor ==============

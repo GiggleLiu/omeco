@@ -5,8 +5,8 @@ use pyo3::prelude::*;
 use std::collections::HashMap;
 
 use omeco::{
-    CodeOptimizer, ContractionComplexity, EinCode, ExhaustiveSearch, GreedyMethod, NestedEinsum,
-    ScoreFunction, SlicedEinsum, TreeSA, TreeSASlicer, Treewidth,
+    CodeOptimizer, ContractionComplexity, EinCode, ExhaustiveSearch, GreedyMethod, Label,
+    NestedEinsum, ScoreFunction, SlicedEinsum, TreeSA, TreeSASlicer, Treewidth,
 };
 
 /// A contraction order represented as a nested einsum tree.
@@ -543,34 +543,14 @@ impl PyTreeSA {
     ///     niters: Iterations per temperature level (default: 50).
     ///     betas: Inverse temperature schedule. If None, uses default schedule.
     ///     score: Score function for evaluating solutions. If None, uses default.
-    ///     preprocess: Simplify the network (splice degree-2/parallel tensors) before
-    ///                 annealing, then splice the reduced tree back (default: True).
-    ///     surgery_iters: Number of interleaved anneal-surgery rounds run on
-    ///                    the reduced network before splice-back (each round is
-    ///                    one waist-surgery iteration plus cold span-gated fine
-    ///                    tuning); 0 disables the loop (default: 0). After
-    ///                    splice-back, the result is guarded against the
-    ///                    rounds-off baseline and is reproducible for any fixed
-    ///                    config.
-    ///     surgery_probability: Probability that a local TreeSA sweep is
-    ///                          replaced by one waist-surgery update at the
-    ///                          current temperature (default: 0.0).
     #[new]
-    #[pyo3(signature = (ntrials=10, niters=50, betas=None, score=None, preprocess=true, surgery_iters=0, surgery_probability=0.0))]
+    #[pyo3(signature = (ntrials=10, niters=50, betas=None, score=None))]
     fn new(
         ntrials: usize,
         niters: usize,
         betas: Option<Vec<f64>>,
         score: Option<PyScoreFunction>,
-        preprocess: bool,
-        surgery_iters: u64,
-        surgery_probability: f64,
     ) -> PyResult<Self> {
-        if !surgery_probability.is_finite() || !(0.0..=1.0).contains(&surgery_probability) {
-            return Err(PyValueError::new_err(
-                "surgery_probability must be finite and in [0, 1]",
-            ));
-        }
         let defaults = TreeSA::default();
         let betas = betas.unwrap_or_else(|| defaults.betas.clone());
         let score = score
@@ -581,9 +561,6 @@ impl PyTreeSA {
             ntrials,
             niters,
             score,
-            preprocess,
-            surgery_iters,
-            surgery_probability,
             ..defaults
         };
         Ok(Self { inner })
@@ -629,42 +606,15 @@ impl PyTreeSA {
         }
     }
 
-    /// Whether the network is simplified before annealing and spliced back after.
-    #[getter]
-    fn preprocess(&self) -> bool {
-        self.inner.preprocess
-    }
-
-    /// Number of interleaved anneal-surgery rounds run on the reduced network
-    /// before splice-back; each round is one waist-surgery iteration plus cold
-    /// span-gated fine tuning. 0 disables the loop.
-    #[getter]
-    fn surgery_iters(&self) -> u64 {
-        self.inner.surgery_iters
-    }
-
-    /// Probability that a local sweep is replaced by a surgery update.
-    #[getter]
-    fn surgery_probability(&self) -> f64 {
-        self.inner.surgery_probability
-    }
-
     fn __repr__(&self) -> String {
         format!(
-            "TreeSA(ntrials={}, niters={}, score={}, preprocess={}, surgery_iters={}, surgery_probability={})",
+            "TreeSA(ntrials={}, niters={}, score={})",
             self.inner.ntrials,
             self.inner.niters,
             PyScoreFunction {
                 inner: self.inner.score.clone()
             }
             .__repr__(),
-            if self.inner.preprocess {
-                "True"
-            } else {
-                "False"
-            },
-            self.inner.surgery_iters,
-            self.inner.surgery_probability,
         )
     }
 }
@@ -857,65 +807,6 @@ impl PySimplifyReport {
     }
 }
 
-/// Diagnostics from a `waist_refine` run.
-#[pyclass(name = "WaistReport")]
-#[derive(Clone)]
-pub struct PyWaistReport {
-    inner: omeco::waist_surgery::WaistReport,
-}
-
-#[pymethods]
-impl PyWaistReport {
-    /// Number of tensors in the input network.
-    #[getter]
-    fn n_original(&self) -> usize {
-        self.inner.n_original
-    }
-
-    /// Number of waist-surgery iterations attempted.
-    #[getter]
-    fn surgery_calls(&self) -> u64 {
-        self.inner.surgery_calls
-    }
-
-    /// Iterations where bounded FM strictly improved the incumbent partition
-    /// under the same cut-weight functional.
-    #[getter]
-    fn cheaper_cuts(&self) -> u64 {
-        self.inner.cheaper_cuts
-    }
-
-    /// Candidates that passed the no-new-bottleneck gate and entered rebuilding.
-    #[getter]
-    fn rebuild_attempts(&self) -> u64 {
-        self.inner.rebuild_attempts
-    }
-
-    /// Rebuilds that strictly lowered the global time complexity and were kept.
-    #[getter]
-    fn rebuild_accepts(&self) -> u64 {
-        self.inner.rebuild_accepts
-    }
-
-    /// Iterations where the bounded FM search found no cheaper comparable cut.
-    #[getter]
-    fn waist_min_hits(&self) -> u64 {
-        self.inner.waist_min_hits
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "WaistReport(n_original={}, surgery_calls={}, cheaper_cuts={}, rebuild_attempts={}, rebuild_accepts={}, waist_min_hits={})",
-            self.inner.n_original,
-            self.inner.surgery_calls,
-            self.inner.cheaper_cuts,
-            self.inner.rebuild_attempts,
-            self.inner.rebuild_accepts,
-            self.inner.waist_min_hits
-        )
-    }
-}
-
 /// Optimize the contraction order using greedy method.
 ///
 /// Args:
@@ -964,7 +855,7 @@ fn optimize_treesa(
     let code = EinCode::new(ixs, out);
     let opt = match optimizer {
         Some(opt) => opt,
-        None => PyTreeSA::new(10, 50, None, None, true, 0, 0.0)?,
+        None => PyTreeSA::new(10, 50, None, None)?,
     };
 
     opt.inner
@@ -976,18 +867,14 @@ fn optimize_treesa(
 /// Simplify a network (splice degree-2/parallel tensors), optimize the reduced
 /// network, then splice the reduced tree back into a full contraction tree.
 ///
-/// Only a `GreedyMethod` optimizer is accepted here: the reduced-network
-/// optimizer is generic over `CodeOptimizer` on the Rust side, which cannot
-/// cross the PyO3 boundary, so Greedy is the documented inner optimizer for
-/// this pipeline. TreeSA users get the same simplify/splice behavior via
-/// `TreeSA(preprocess=True)` (the default) instead of calling this function
-/// directly.
+/// Any optimizer accepted by `optimize_code` works here, including
+/// `GreedyMethod`, `ExhaustiveSearch`, `TreeSA`, and `Treewidth`.
 ///
 /// Args:
 ///     ixs: List of index lists for each tensor.
 ///     out: Output indices.
 ///     sizes: Dictionary mapping indices to their dimensions.
-///     optimizer: GreedyMethod optimizer for the reduced network (default: GreedyMethod()).
+///     optimizer: Optimizer for the reduced network (default: GreedyMethod()).
 ///
 /// Returns:
 ///     A tuple of (optimized contraction tree, SimplifyReport).
@@ -997,56 +884,17 @@ fn simplify_then_optimize(
     ixs: Vec<Vec<i64>>,
     out: Vec<i64>,
     sizes: HashMap<i64, usize>,
-    optimizer: Option<PyGreedyMethod>,
+    optimizer: Option<PyOptimizer>,
 ) -> PyResult<(PyNestedEinsum, PySimplifyReport)> {
     let code = EinCode::new(ixs, out);
-    let opt = optimizer.map(|o| o.inner).unwrap_or_default();
+    let opt = optimizer.unwrap_or_else(|| {
+        PyOptimizer::Greedy(PyGreedyMethod {
+            inner: GreedyMethod::default(),
+        })
+    });
     omeco::preprocess::simplify_then_optimize(&code, &sizes, &opt)
         .map(|(t, r)| (PyNestedEinsum { inner: t }, PySimplifyReport { inner: r }))
         .ok_or_else(|| PyValueError::new_err("optimization failed"))
-}
-
-/// Refine a contraction tree with a bounded waist-surgery pass: repeatedly
-/// finds and repairs the tree's costliest cut, keeping only rebuilds that
-/// strictly lower the global time complexity, within a wall-clock budget.
-///
-/// Args:
-///     tree: Seed contraction tree to refine (e.g. from `optimize_code`).
-///     ixs: List of index lists for each tensor.
-///     out: Output indices.
-///     sizes: Dictionary mapping indices to their dimensions.
-///     budget_secs: Wall-clock seconds to spend surgering; must be finite and >= 0.
-///     max_iters: Deterministic cap on the number of surgery iterations
-///                started; 0 (default) is uncapped, bounded only by
-///                `budget_secs`.
-///
-/// Returns:
-///     A tuple of (refined contraction tree, WaistReport). The refined tree's
-///     time complexity is never worse than the input tree's.
-#[pyfunction]
-#[pyo3(signature = (tree, ixs, out, sizes, budget_secs, max_iters=0))]
-fn waist_refine(
-    tree: PyNestedEinsum,
-    ixs: Vec<Vec<i64>>,
-    out: Vec<i64>,
-    sizes: HashMap<i64, usize>,
-    budget_secs: f64,
-    max_iters: u64,
-) -> PyResult<(PyNestedEinsum, PyWaistReport)> {
-    if !budget_secs.is_finite() || budget_secs < 0.0 {
-        return Err(PyValueError::new_err(
-            "budget_secs must be a non-negative finite number",
-        ));
-    }
-    let code = EinCode::new(ixs, out);
-    let (t, r) = omeco::waist_surgery::refine_capped(
-        &tree.inner,
-        &code,
-        &sizes,
-        std::time::Duration::from_secs_f64(budget_secs),
-        max_iters,
-    );
-    Ok((PyNestedEinsum { inner: t }, PyWaistReport { inner: r }))
 }
 
 /// Optimize the contraction order using the treewidth heuristic.
@@ -1249,6 +1097,21 @@ enum PyOptimizer {
     Treewidth(PyTreewidth),
 }
 
+impl CodeOptimizer for PyOptimizer {
+    fn optimize<L: Label>(
+        &self,
+        code: &EinCode<L>,
+        size_dict: &HashMap<L, usize>,
+    ) -> Option<NestedEinsum<L>> {
+        match self {
+            PyOptimizer::Greedy(opt) => opt.inner.optimize(code, size_dict),
+            PyOptimizer::Exhaustive(opt) => opt.inner.optimize(code, size_dict),
+            PyOptimizer::TreeSA(opt) => opt.inner.optimize(code, size_dict),
+            PyOptimizer::Treewidth(opt) => opt.inner.optimize(code, size_dict),
+        }
+    }
+}
+
 /// Optimize the contraction order using the specified optimizer.
 ///
 /// This is the unified interface for contraction order optimization.
@@ -1257,8 +1120,8 @@ enum PyOptimizer {
 ///     ixs: List of index lists for each tensor (e.g., [[0, 1], [1, 2]]).
 ///     out: Output indices (e.g., [0, 2]).
 ///     sizes: Dictionary mapping indices to their dimensions.
-///     optimizer: Optimizer to use (GreedyMethod, ExhaustiveSearch, or TreeSA).
-///                Defaults to GreedyMethod().
+///     optimizer: Optimizer to use (GreedyMethod, ExhaustiveSearch, TreeSA, or
+///                Treewidth). Defaults to GreedyMethod().
 ///
 /// Returns:
 ///     Optimized contraction tree as NestedEinsum.
@@ -1315,14 +1178,12 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreewidth>()?;
     m.add_class::<PyTreeSASlicer>()?;
     m.add_class::<PySimplifyReport>()?;
-    m.add_class::<PyWaistReport>()?;
     m.add_function(wrap_pyfunction!(optimize_code, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_greedy, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_exhaustive, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_treesa, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_treewidth, m)?)?;
     m.add_function(wrap_pyfunction!(simplify_then_optimize, m)?)?;
-    m.add_function(wrap_pyfunction!(waist_refine, m)?)?;
     m.add_function(wrap_pyfunction!(contraction_complexity, m)?)?;
     m.add_function(wrap_pyfunction!(sliced_complexity, m)?)?;
     m.add_function(wrap_pyfunction!(uniform_size_dict, m)?)?;
