@@ -47,8 +47,9 @@ omeco adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   could shift results by several bits.
 - The Julia behavioral-alignment rule is retired; JSON interop is unchanged.
 - Note for downstream Rust code: `expr_tree::ExprInfo` gained a public
-  `leaf_input_dims` field since 0.2.6, so code that constructs or exhaustively
-  destructures it by fields needs updating.
+  `leaf_input_dims` field and `TreeSASlicer` gained a public `forbidden_slices`
+  field since 0.2.6, so code that constructs or exhaustively destructures them
+  by fields needs updating.
 
 ### Fixed
 
