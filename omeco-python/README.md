@@ -12,11 +12,12 @@ Ported from [OMEinsumContractionOrders.jl](https://github.com/TensorBFS/OMEinsum
 
 When contracting multiple tensors together, the order of contractions significantly affects computational cost. Finding the optimal contraction order is NP-complete, but good heuristics can find near-optimal solutions quickly.
 
-This library provides three optimization algorithms:
+This library provides four optimization algorithms:
 
 - **GreedyMethod**: Fast O(n² log n) greedy algorithm
 - **ExhaustiveSearch**: Exact dynamic programming for small networks
 - **TreeSA**: Simulated annealing for higher quality solutions
+- **Treewidth**: Scalable treewidth-heuristic elimination-order optimizer
 
 ## Installation
 
@@ -32,13 +33,13 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-omeco = "0.1"
+omeco = "0.2"
 ```
 
 ## Python Quick Start
 
 ```python
-from omeco import optimize_greedy, contraction_complexity
+from omeco import optimize_code, GreedyMethod, contraction_complexity
 
 # Matrix chain: A[0,1] × B[1,2] × C[2,3] → D[0,3]
 ixs = [[0, 1], [1, 2], [2, 3]]
@@ -46,7 +47,7 @@ out = [0, 3]
 sizes = {0: 100, 1: 200, 2: 50, 3: 100}
 
 # Optimize contraction order
-tree = optimize_greedy(ixs, out, sizes)
+tree = optimize_code(ixs, out, sizes, GreedyMethod())
 
 # Check complexity
 complexity = contraction_complexity(tree, ixs, sizes)
@@ -59,7 +60,7 @@ The optimized contraction tree can be used with PyTorch to perform tensor contra
 
 ```python
 import torch
-from omeco import optimize_greedy, contraction_complexity
+from omeco import optimize_code, GreedyMethod, contraction_complexity
 
 # Step 1: Define einsum notation and input tensors
 ixs = [[0, 1], [1, 2], [2, 3], [3, 4]]  # A(i,j) × B(j,k) × C(k,l) × D(l,m)
@@ -74,7 +75,7 @@ tensors = [
 ]
 
 # Step 2: Optimize contraction order
-tree = optimize_greedy(ixs, out, dims)
+tree = optimize_code(ixs, out, dims, GreedyMethod())
 print(f"Optimized tree: {tree}")
 
 # Step 3: Contract using the optimized order

@@ -5,8 +5,8 @@ use pyo3::prelude::*;
 use std::collections::HashMap;
 
 use omeco::{
-    CodeOptimizer, ContractionComplexity, EinCode, ExhaustiveSearch, GreedyMethod, NestedEinsum,
-    ScoreFunction, SlicedEinsum, TreeSA, TreeSASlicer, Treewidth,
+    CodeOptimizer, ContractionComplexity, EinCode, ExhaustiveSearch, GreedyMethod, Label,
+    NestedEinsum, ScoreFunction, SlicedEinsum, TreeSA, TreeSASlicer, Treewidth,
 };
 
 /// A contraction order represented as a nested einsum tree.
@@ -867,16 +867,14 @@ fn optimize_treesa(
 /// Simplify a network (splice degree-2/parallel tensors), optimize the reduced
 /// network, then splice the reduced tree back into a full contraction tree.
 ///
-/// Only a `GreedyMethod` optimizer is accepted here: the reduced-network
-/// optimizer is generic over `CodeOptimizer` on the Rust side, which cannot
-/// cross the PyO3 boundary, so Greedy is the documented inner optimizer for
-/// this function.
+/// Any optimizer accepted by `optimize_code` works here, including
+/// `GreedyMethod`, `ExhaustiveSearch`, `TreeSA`, and `Treewidth`.
 ///
 /// Args:
 ///     ixs: List of index lists for each tensor.
 ///     out: Output indices.
 ///     sizes: Dictionary mapping indices to their dimensions.
-///     optimizer: GreedyMethod optimizer for the reduced network (default: GreedyMethod()).
+///     optimizer: Optimizer for the reduced network (default: GreedyMethod()).
 ///
 /// Returns:
 ///     A tuple of (optimized contraction tree, SimplifyReport).
@@ -886,10 +884,14 @@ fn simplify_then_optimize(
     ixs: Vec<Vec<i64>>,
     out: Vec<i64>,
     sizes: HashMap<i64, usize>,
-    optimizer: Option<PyGreedyMethod>,
+    optimizer: Option<PyOptimizer>,
 ) -> PyResult<(PyNestedEinsum, PySimplifyReport)> {
     let code = EinCode::new(ixs, out);
-    let opt = optimizer.map(|o| o.inner).unwrap_or_default();
+    let opt = optimizer.unwrap_or_else(|| {
+        PyOptimizer::Greedy(PyGreedyMethod {
+            inner: GreedyMethod::default(),
+        })
+    });
     omeco::preprocess::simplify_then_optimize(&code, &sizes, &opt)
         .map(|(t, r)| (PyNestedEinsum { inner: t }, PySimplifyReport { inner: r }))
         .ok_or_else(|| PyValueError::new_err("optimization failed"))
@@ -1095,6 +1097,21 @@ enum PyOptimizer {
     Treewidth(PyTreewidth),
 }
 
+impl CodeOptimizer for PyOptimizer {
+    fn optimize<L: Label>(
+        &self,
+        code: &EinCode<L>,
+        size_dict: &HashMap<L, usize>,
+    ) -> Option<NestedEinsum<L>> {
+        match self {
+            PyOptimizer::Greedy(opt) => opt.inner.optimize(code, size_dict),
+            PyOptimizer::Exhaustive(opt) => opt.inner.optimize(code, size_dict),
+            PyOptimizer::TreeSA(opt) => opt.inner.optimize(code, size_dict),
+            PyOptimizer::Treewidth(opt) => opt.inner.optimize(code, size_dict),
+        }
+    }
+}
+
 /// Optimize the contraction order using the specified optimizer.
 ///
 /// This is the unified interface for contraction order optimization.
@@ -1103,8 +1120,8 @@ enum PyOptimizer {
 ///     ixs: List of index lists for each tensor (e.g., [[0, 1], [1, 2]]).
 ///     out: Output indices (e.g., [0, 2]).
 ///     sizes: Dictionary mapping indices to their dimensions.
-///     optimizer: Optimizer to use (GreedyMethod, ExhaustiveSearch, or TreeSA).
-///                Defaults to GreedyMethod().
+///     optimizer: Optimizer to use (GreedyMethod, ExhaustiveSearch, TreeSA, or
+///                Treewidth). Defaults to GreedyMethod().
 ///
 /// Returns:
 ///     Optimized contraction tree as NestedEinsum.

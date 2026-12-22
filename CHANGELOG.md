@@ -4,7 +4,7 @@ All notable changes to omeco are documented here. This file is the single
 authoritative changelog; the mdBook appendix page includes it verbatim.
 omeco adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.2.7 — 2026-12-21
 
 ### Added
 
@@ -46,13 +46,23 @@ omeco adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `TreeSA::default()` (`0..300`); the previous duplicate used `1..=300` and
   could shift results by several bits.
 - The Julia behavioral-alignment rule is retired; JSON interop is unchanged.
+- Note for downstream Rust code: `expr_tree::ExprInfo` gained a public
+  `leaf_input_dims` field since 0.2.6, so code that constructs or exhaustively
+  destructures it by fields needs updating.
 
 ### Fixed
 
 - Worker-thread stack overflow on deep contraction trees (issue #29): TreeSA
   trial pools now size worker stacks from the network size.
-- Python extension builds default to an optimized profile, so an unoptimized
-  build no longer reads as a library performance problem.
+- `make python-dev` now builds with `--release`, so the development install no
+  longer reads as a library performance problem. Direct `maturin develop`
+  invocations still follow maturin's own profile default.
+
+## 0.2.6 — 2026-07-10
+
+### Changed
+
+- Updated dependencies to the latest compatible versions.
 
 ## 0.2.5 — 2026-06-30
 

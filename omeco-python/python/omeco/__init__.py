@@ -14,12 +14,18 @@ Classes:
     ExhaustiveSearch: Exact optimizer for small tensor networks.
         ExhaustiveSearch(verbose=False)
 
+    optimize_code / optimize_exhaustive / optimize_treewidth: Unified and
+    optimizer-specific entry points.
+    simplify_then_optimize: Explicit structural simplification before optimization.
+
     TreeSA: Simulated annealing optimizer.
         TreeSA(ntrials=10, niters=50, betas=None, score=None)
         TreeSA.fast(score=None)
 
     Treewidth: Scalable treewidth-heuristic elimination-order optimizer.
         Treewidth(algorithm="min_degree")
+
+    SimplifyReport: Statistics returned by simplify_then_optimize.
 
     TreeSASlicer: Slicing optimizer for reducing space complexity.
         TreeSASlicer(ntrials=10, niters=10, betas=None, fixed_slices=None,

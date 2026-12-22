@@ -6,6 +6,7 @@ from omeco import (
     ExhaustiveSearch,
     TreeSA,
     TreeSASlicer,
+    Treewidth,
     ScoreFunction,
     optimize_code,
     optimize_exhaustive,
@@ -480,7 +481,7 @@ def test_treesa_default_beta_schedule_matches_rust():
 
 
 def test_treesa_repr():
-    """__repr__ must surface the constructor arguments."""
+    """__repr__ surfaces the constructor arguments it reports."""
     opt = TreeSA(ntrials=3, niters=15)
     repr_str = repr(opt)
     assert "TreeSA" in repr_str
@@ -488,21 +489,38 @@ def test_treesa_repr():
     assert "niters=15" in repr_str
 
 
+def test_treesa_rejects_removed_pipeline_kwargs():
+    """Removed pipeline knobs must not be silently accepted."""
+    for kwarg in ("preprocess", "surgery_iters", "surgery_probability"):
+        with pytest.raises(TypeError):
+            TreeSA(**{kwarg: 1})
+
+
 CHAIN_IXS = [[0, 1], [1, 2], [2, 3], [3, 4]]
 CHAIN_OUT = [0, 4]
 CHAIN_SIZES = {i: 2 for i in range(5)}
 
 
-def test_treesa_default_keeps_all_leaves():
-    tree = optimize_code(CHAIN_IXS, CHAIN_OUT, CHAIN_SIZES, TreeSA(ntrials=1, niters=5))
-    assert tree.leaf_count() == 4
-
-
-def test_simplify_then_optimize_reports_shrink():
+def test_simplify_then_optimize_collapses_chain():
     tree, report = simplify_then_optimize(CHAIN_IXS, CHAIN_OUT, CHAIN_SIZES, GreedyMethod())
     assert tree.leaf_count() == 4
     assert report.n_original == 4
-    assert report.n_reduced <= report.n_original
+    assert report.n_reduced == 1
+    assert report.shrink == pytest.approx(0.75)
+
+
+def test_simplify_then_optimize_accepts_every_optimizer():
+    for optimizer in (
+        GreedyMethod(),
+        TreeSA(ntrials=1, niters=5),
+        Treewidth(),
+        ExhaustiveSearch(),
+    ):
+        tree, report = simplify_then_optimize(
+            CHAIN_IXS, CHAIN_OUT, CHAIN_SIZES, optimizer
+        )
+        assert tree.leaf_count() == 4
+        assert report.n_reduced < report.n_original
 
 
 # ============== New tests for TreeSASlicer constructor ==============

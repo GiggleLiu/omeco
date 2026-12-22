@@ -115,8 +115,9 @@ pub struct Simplified<L: Label> {
 /// a surviving tensor whose rank and dimension-aware storage are no larger than
 /// the respective maximum of the inputs. Missing dimensions are treated as one,
 /// consistently with the other optimizers. The pass is deterministic (labels,
-/// neighbours, and requeued tensors are processed in sorted order); `Ord` is
-/// provided by the `Label` trait.
+/// neighbours, and requeued tensors are processed in sorted order), which is
+/// why this function carries the `L: Label + Ord` bound instead of requiring
+/// ordering from every label type.
 ///
 /// # Example
 ///

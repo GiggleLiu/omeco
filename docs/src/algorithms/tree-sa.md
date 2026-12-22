@@ -45,7 +45,10 @@ tree = optimize_code(ixs, out, sizes, optimizer)
 use omeco::{TreeSA, ScoreFunction, optimize_code};
 
 let score = ScoreFunction::default();
-let optimizer = TreeSA::fast(score);
+let optimizer = TreeSA {
+    score,
+    ..TreeSA::fast()
+};
 let tree = optimize_code(&code, &sizes, &optimizer)?;
 ```
 
@@ -71,7 +74,7 @@ Number of iterations per trial.
 
 Temperature schedule for simulated annealing.
 
-- Default: logarithmic schedule from 1 to 40
+- Default: `0..300` linear schedule from β = 0.01 to ~15 (step 0.05)
 - Custom: `[β₁, β₂, ..., βₙ]` where β = 1/temperature
 - Higher β = less randomness (exploitation)
 - Lower β = more randomness (exploration)

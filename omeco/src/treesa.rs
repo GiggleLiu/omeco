@@ -709,8 +709,8 @@ where
 /// — x86_64 yields a negative NaN for `0.0 * inf` where aarch64 yields a
 /// positive one. Under `total_cmp` the overflowed trial would therefore *win*
 /// on x86_64 and lose on aarch64, which both returns a nonsense tree and
-/// breaks the cross-platform determinism the committed benchmark artifact
-/// depends on. Testing `is_nan()` explicitly is sign-agnostic.
+/// breaks cross-platform reproducibility. Testing `is_nan()` explicitly is
+/// sign-agnostic.
 fn nan_last(a: f64, b: f64) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a.is_nan(), b.is_nan()) {
@@ -867,6 +867,7 @@ fn optimize_treesa_core<L: Label>(
 /// the edge count `nedge` needed to build a [`ScratchSpace`]. This lets a caller
 /// (e.g. an example binary) run its own wall-clock-indexed anneal loop over the
 /// public `expr_tree` utilities and convert back with [`warm_exprtree_to_nested`].
+#[derive(Debug, Clone)]
 pub struct WarmAnnealCtx<L: Label> {
     /// The seed tree as a mutable expression tree.
     pub tree: ExprTree,
@@ -2291,6 +2292,17 @@ mod tests {
         .into();
         let tree = optimize_treesa(&code, &sizes, &TreeSA::fast()).unwrap();
         assert_eq!(tree.leaf_count(), 3);
+
+        let greedy = crate::optimize_greedy(&code, &sizes, &GreedyMethod::default()).unwrap();
+        assert_eq!(greedy.leaf_count(), 3);
+        let exact =
+            crate::optimize_exhaustive(&code, &sizes, &crate::ExhaustiveSearch::default()).unwrap();
+        assert_eq!(exact.leaf_count(), 3);
+        let width = crate::optimize_treewidth(&code, &sizes, &crate::Treewidth::default()).unwrap();
+        assert_eq!(width.leaf_count(), 3);
+        let sliced = crate::slice_code(&tree, &sizes, &crate::TreeSASlicer::fast(), &code.ixs)
+            .expect("slicing must accept an Ord-free label");
+        assert_eq!(sliced.eins.leaf_count(), 3);
     }
 
     /// A rewrite performed through the warm-start API must round-trip: leaves
@@ -2340,7 +2352,39 @@ mod tests {
         leaves.sort_unstable();
         assert_eq!(leaves, vec![0, 1, 2, 3]);
 
-        let cc = crate::contraction_complexity(&back, &sizes, &code.ixs);
-        assert!(cc.tc.is_finite() && cc.sc.is_finite());
+        // The root output order is preserved verbatim.
+        assert_eq!(back.output_labels(&code.ixs), code.iy);
+
+        // Every node's inputs must match its children's outputs.
+        fn check_interfaces(tree: &NestedEinsum<char>, code: &EinCode<char>) {
+            if let NestedEinsum::Node { args, eins } = tree {
+                for (child, child_ixs) in args.iter().zip(eins.ixs.iter()) {
+                    if let NestedEinsum::Node { eins: ce, .. } = child {
+                        assert_eq!(&ce.iy, child_ixs, "child output must feed the parent");
+                    }
+                    check_interfaces(child, code);
+                }
+            }
+            let _ = code;
+        }
+        check_interfaces(&back, &code);
+
+        // Numerically equivalent contraction: same tensor value as the seed.
+        use crate::test_utils::{execute_nested, tensors_approx_equal, NaiveContractor};
+        let mut contractor = NaiveContractor::new();
+        for (tensor, labels) in code.ixs.iter().enumerate() {
+            contractor.add_tensor(tensor, labels.iter().map(|l| sizes[l]).collect());
+        }
+        let label_map: HashMap<char, usize> = code
+            .unique_labels()
+            .into_iter()
+            .map(|l| (l, l as usize))
+            .collect();
+        let mut seed_contractor = contractor.clone();
+        let seed_idx = execute_nested(&seed, &mut seed_contractor, &label_map);
+        let back_idx = execute_nested(&back, &mut contractor, &label_map);
+        let seed_value = seed_contractor.get_tensor(seed_idx).unwrap();
+        let back_value = contractor.get_tensor(back_idx).unwrap();
+        assert!(tensors_approx_equal(seed_value, back_value, 1e-9, 1e-9));
     }
 }

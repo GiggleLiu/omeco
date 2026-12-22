@@ -1,6 +1,6 @@
 # Algorithm Comparison
 
-Detailed comparison of GreedyMethod, ExhaustiveSearch, and TreeSA.
+Detailed comparison of GreedyMethod, ExhaustiveSearch, TreeSA, and Treewidth.
 
 ## Quick Summary
 
