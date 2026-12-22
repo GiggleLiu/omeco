@@ -5,19 +5,10 @@
 //! the Metropolis criterion.
 
 use crate::eincode::{EinCode, NestedEinsum};
-use crate::expr_tree::{
-    apply_rule_mut, tree_complexity, DecompositionType, ExprTree, Rule, ScratchSpace,
-};
+use crate::expr_tree::{apply_rule_mut, DecompositionType, ExprTree, Rule, ScratchSpace};
 use crate::greedy::{optimize_greedy, GreedyMethod};
-use crate::preprocess::{simplify, splice};
 use crate::score::ScoreFunction;
 use crate::utils::fast_log2sumexp2;
-#[cfg(test)]
-use crate::waist_surgery::refine_capped;
-use crate::waist_surgery::{
-    gated_sweep, node_tc, refine_capped_seeded_with_trace_opts, SurgeryOptions, SurgeryScope,
-    WaistUpdate,
-};
 use crate::Label;
 use rand::prelude::*;
 use rayon::prelude::*;
@@ -38,59 +29,6 @@ pub struct TreeSA {
     pub score: ScoreFunction,
     /// Decomposition type (Tree or Path)
     pub decomposition_type: DecompositionType,
-    /// Run the structural simplification front-end before annealing
-    /// (simplify → optimize the reduced network → splice back). Deterministic
-    /// and exactness-preserving; see [`crate::preprocess`].
-    ///
-    /// [`optimize_treesa`] auto-skips this step (treating it as `false`)
-    /// whenever `decomposition_type` is [`DecompositionType::Path`], even if
-    /// this field is set to `true`: splice does not preserve the
-    /// path-decomposition guarantee. See [`TreeSA::path`].
-    pub preprocess: bool,
-    /// Number of interleaved anneal–surgery rounds ([`anneal_refine_rounds`],
-    /// the paper's Algorithm 1) run on the tree the pipeline selected; `0`
-    /// disables the loop entirely (the default). Each round applies one
-    /// waist-surgery iteration and then a cold fine-tuning pass: at most 15
-    /// stratified configured levels with `β >= 1`, at most 30 span-gated sweeps
-    /// per coarse-to-fine span, and at most three deterministic serial trials.
-    /// This follows TensorBranching's specified-tree `TreeSARefiner` policy and
-    /// avoids restarting an already optimized tree at the default schedule's
-    /// hot end.
-    ///
-    /// The best reduced-network tree seen in the loop is returned. After
-    /// splice-back, [`optimize_treesa`] compares it with the rounds-off result
-    /// on the original network, so enabling any positive round count is never
-    /// worse than leaving the loop off under the configured [`TreeSA::score`]
-    /// (`tc` alone carries no such guarantee). The standalone
-    /// [`anneal_refine_rounds`] loop is additionally monotone in its round
-    /// count, under that same score, on the network it is given. See
-    /// [`crate::waist_surgery`] for the surgery step itself.
-    ///
-    /// # Path decomposition
-    ///
-    /// [`optimize_treesa`] auto-skips the rounds loop (treating this field as
-    /// `0`) whenever `decomposition_type` is [`DecompositionType::Path`]:
-    /// neither surgery nor the specified-tree fine tuning preserves the
-    /// path-decomposition guarantee. See [`TreeSA::path`].
-    ///
-    /// # Determinism
-    ///
-    /// Unlike the low-level [`crate::waist_surgery::refine`]/[`refine_capped`]
-    /// wall-clock APIs, `optimize_treesa` binds the loop to no deadline —
-    /// internal RNG seeds are fixed throughout. The whole `TreeSA` API is
-    /// therefore fully reproducible across machines for any fixed config,
-    /// including configs with `surgery_iters > 0`.
-    ///
-    /// [`refine_capped`]: crate::waist_surgery::refine_capped
-    pub surgery_iters: u64,
-    /// Probability that a TreeSA sweep is replaced by one global waist-surgery
-    /// proposal. The proposal is accepted by the Metropolis rule at the current
-    /// inverse temperature; cooling then continues without a restart or a
-    /// post-surgery anneal. `0.0` disables the rule (the default).
-    ///
-    /// The rule is skipped for [`DecompositionType::Path`] because the global
-    /// repartition is not path-preserving.
-    pub surgery_probability: f64,
 }
 
 /// Method for initializing the contraction tree.
@@ -114,9 +52,6 @@ impl Default for TreeSA {
             initializer: Initializer::Greedy,
             score: ScoreFunction::default(),
             decomposition_type: DecompositionType::Tree,
-            preprocess: true,
-            surgery_iters: 0,
-            surgery_probability: 0.0,
         }
     }
 }
@@ -137,9 +72,6 @@ impl TreeSA {
             initializer,
             score,
             decomposition_type: DecompositionType::Tree,
-            preprocess: true,
-            surgery_iters: 0,
-            surgery_probability: 0.0,
         }
     }
 
@@ -155,26 +87,10 @@ impl TreeSA {
     }
 
     /// Create a path decomposition variant (linear contraction order).
-    ///
-    /// Sets `preprocess: false`: [`crate::preprocess::splice`] is
-    /// decomposition-agnostic — it substitutes each reduced-network leaf with
-    /// whatever binary subtree `simplify` merged for it, which is not
-    /// path-shaped in general. Running the front-end here can give the
-    /// spliced tree a node with two non-leaf children, breaking this preset's
-    /// documented "linear contraction order" guarantee
-    /// (see [`NestedEinsum::is_path_decomposition`]).
-    ///
-    /// For the same reason, [`optimize_treesa`] also skips the
-    /// [`TreeSA::surgery_iters`] rounds loop and the
-    /// [`TreeSA::surgery_probability`] update rule for path configs: waist
-    /// surgery rebuilds subtrees around a re-optimized cut and the
-    /// specified-tree fine tuner applies general binary-tree moves, neither of which
-    /// is path-preserving.
     pub fn path() -> Self {
         Self {
             initializer: Initializer::Random,
             decomposition_type: DecompositionType::Path,
-            preprocess: false,
             ..Default::default()
         }
     }
@@ -200,70 +116,6 @@ impl TreeSA {
     /// Set the inverse temperature schedule.
     pub fn with_betas(mut self, betas: Vec<f64>) -> Self {
         self.betas = betas;
-        self
-    }
-
-    /// Enable or disable the structural simplification front-end.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use omeco::{optimize_treesa, EinCode, TreeSA};
-    /// use std::collections::HashMap;
-    ///
-    /// let code = EinCode::new(
-    ///     vec![vec!['i', 'j'], vec!['j', 'k'], vec!['k', 'l']],
-    ///     vec!['i', 'l'],
-    /// );
-    /// let sizes: HashMap<char, usize> = [('i', 2), ('j', 2), ('k', 2), ('l', 2)].into();
-    /// let config = TreeSA::fast().with_preprocess(false);
-    /// let tree = optimize_treesa(&code, &sizes, &config).unwrap();
-    /// assert_eq!(tree.leaf_count(), 3);
-    /// ```
-    pub fn with_preprocess(mut self, preprocess: bool) -> Self {
-        self.preprocess = preprocess;
-        self
-    }
-
-    /// Set the number of interleaved anneal–surgery rounds (0 disables).
-    ///
-    /// Each round uses the cold specified-tree fine-tuning policy documented on
-    /// [`TreeSA::surgery_iters`]; the end-to-end result is guarded against the
-    /// rounds-off baseline. The loop is skipped for
-    /// [`DecompositionType::Path`] configs (it is not path-preserving).
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use omeco::{optimize_treesa, EinCode, TreeSA};
-    /// use std::collections::HashMap;
-    ///
-    /// let code = EinCode::new(
-    ///     vec![vec!['i', 'j'], vec!['j', 'k'], vec!['k', 'l']],
-    ///     vec!['i', 'l'],
-    /// );
-    /// let sizes: HashMap<char, usize> = [('i', 2), ('j', 2), ('k', 2), ('l', 2)].into();
-    /// let config = TreeSA::fast().with_surgery_iters(5);
-    /// let tree = optimize_treesa(&code, &sizes, &config).unwrap();
-    /// assert_eq!(tree.leaf_count(), 3);
-    /// ```
-    pub fn with_surgery_iters(mut self, rounds: u64) -> Self {
-        self.surgery_iters = rounds;
-        self
-    }
-
-    /// Set the probability that one local sweep is replaced by a global
-    /// surgery proposal at the same inverse temperature.
-    ///
-    /// # Panics
-    ///
-    /// Panics unless `probability` is finite and in `[0, 1]`.
-    pub fn with_surgery_probability(mut self, probability: f64) -> Self {
-        assert!(
-            probability.is_finite() && (0.0..=1.0).contains(&probability),
-            "surgery probability must be finite and in [0, 1]"
-        );
-        self.surgery_probability = probability;
         self
     }
 }
@@ -553,553 +405,6 @@ fn optimize_tree_sa<R: Rng>(
     tree
 }
 
-/// Cold, sparse schedule for refining an already-optimized tree.
-///
-/// TensorBranching's `TreeSARefiner` uses `β = 1:1:15`: a specified-tree
-/// refinement does not need the initializer-forgetting, high-temperature end
-/// of the default TreeSA schedule. Preserve custom schedules that contain no
-/// `β >= 1`, and otherwise retain at most 15 stratified cold levels.
-fn fine_tune_beta_schedule(betas: &[f64]) -> Vec<f64> {
-    const MAX_LEVELS: usize = 15;
-    let cold: Vec<f64> = betas.iter().copied().filter(|beta| *beta >= 1.0).collect();
-    let source = if cold.is_empty() { betas } else { &cold };
-    if source.len() <= MAX_LEVELS {
-        return source.to_vec();
-    }
-    let last = source.len() - 1;
-    (0..MAX_LEVELS)
-        .map(|i| source[i * last / (MAX_LEVELS - 1)])
-        .collect()
-}
-
-/// Test-only wrapper around [`fine_tune_tree_sa_counted`] that drops the
-/// sweep count and returns `(best_seen, final_endpoint)`.
-#[cfg(test)]
-fn fine_tune_tree_sa<F>(
-    tree: ExprTree,
-    log2_sizes: &[f64],
-    betas: &[f64],
-    sweeps_per_span: usize,
-    score_tree: &F,
-    rng: &mut rand::rngs::SmallRng,
-    nedge: usize,
-) -> (ExprTree, ExprTree)
-where
-    F: Fn(&ExprTree) -> f64,
-{
-    let (best, endpoint, _) = fine_tune_tree_sa_counted(
-        tree,
-        log2_sizes,
-        betas,
-        sweeps_per_span,
-        score_tree,
-        rng,
-        nedge,
-    );
-    (best, endpoint)
-}
-
-/// Coarse-to-fine span ladder for a tree with `n` leaves: a size-scaled top
-/// span halved down to the finest span of 2. Shared by every rounds fine tuner
-/// so their level structures cannot drift apart.
-fn span_ladder(n: usize) -> Vec<usize> {
-    let mut span = ((n + 29) / 30).max(2);
-    let mut spans = Vec::new();
-    while span > 2 {
-        spans.push(span);
-        span /= 2;
-    }
-    spans.push(2);
-    spans
-}
-
-/// Fine-tune a specified tree and return `(best_seen, final_endpoint, sweeps)`.
-///
-/// The endpoint remains useful diagnostics for fine-tuning damage, but the
-/// paper's `Anneal` operator returns its best tree. The relaxation uses the
-/// span-gated kernel from attempt-054: each level of the coarse-to-fine span
-/// ladder receives `sweeps_per_span` sweeps across the cold beta schedule. The
-/// tree is rescored after every sweep with the caller's emitted-tree scorer, so
-/// a later uphill sweep cannot erase an earlier, better checkpoint. `sweeps`
-/// counts every span-gated sweep executed, which
-/// [`RoundsReport::fine_tune_sweeps_total`] accumulates as a deterministic
-/// work measure.
-fn fine_tune_tree_sa_counted<F>(
-    mut tree: ExprTree,
-    log2_sizes: &[f64],
-    betas: &[f64],
-    sweeps_per_span: usize,
-    score_tree: &F,
-    rng: &mut rand::rngs::SmallRng,
-    nedge: usize,
-) -> (ExprTree, ExprTree, u64)
-where
-    F: Fn(&ExprTree) -> f64,
-{
-    let mut best = tree.clone();
-    let mut best_score = score_tree(&best);
-    let mut scratch = ScratchSpace::new(nedge);
-    let mut s_lin = f64::exp2(tree_complexity(&tree, log2_sizes).0);
-    let mut sweeps_total = 0_u64;
-
-    let n = tree.leaf_count();
-    let spans = span_ladder(n);
-
-    if !betas.is_empty() {
-        let denom = sweeps_per_span.saturating_sub(1).max(1);
-        for span in spans {
-            for sweep in 0..sweeps_per_span {
-                let beta_index = sweep * (betas.len() - 1) / denom;
-                gated_sweep(
-                    &mut tree,
-                    betas[beta_index],
-                    span,
-                    log2_sizes,
-                    rng,
-                    &mut scratch,
-                    &mut s_lin,
-                );
-                sweeps_total += 1;
-                let candidate_score = score_tree(&tree);
-                if candidate_score < best_score {
-                    best_score = candidate_score;
-                    best = tree.clone();
-                }
-            }
-            s_lin = f64::exp2(tree_complexity(&tree, log2_sizes).0);
-        }
-    }
-    (best, tree, sweeps_total)
-}
-
-#[derive(Clone, Copy)]
-struct FrontSchedule {
-    front_log2: f64,
-    width_log2: f64,
-    beta_warm: f64,
-    beta_cold: f64,
-}
-
-/// Immutable band snapshot shaped like the tree it was taken from: a node is in
-/// the band iff its subtree contains a contraction within the band width of the
-/// current waist, which is exactly "the node is, or is an ancestor of, a
-/// qualifying node". Walking this in lockstep with the tree costs `O(1)` per
-/// node instead of hashing a root-relative path.
-enum HeatedBand {
-    Leaf,
-    Node {
-        in_band: bool,
-        left: Box<HeatedBand>,
-        right: Box<HeatedBand>,
-    },
-}
-
-static BAND_LEAF: HeatedBand = HeatedBand::Leaf;
-
-impl HeatedBand {
-    fn in_band(&self) -> bool {
-        matches!(self, HeatedBand::Node { in_band: true, .. })
-    }
-
-    /// Children of this band node. A `Leaf` yields leaves, so a tree that has
-    /// been rewritten since the snapshot simply reads as "outside the band",
-    /// matching the miss a stale path lookup would produce.
-    fn children(&self) -> (&HeatedBand, &HeatedBand) {
-        match self {
-            HeatedBand::Leaf => (&BAND_LEAF, &BAND_LEAF),
-            HeatedBand::Node { left, right, .. } => (left, right),
-        }
-    }
-}
-
-fn round_node_tc(tree: &ExprTree, log2_sizes: &[f64]) -> Option<f64> {
-    let ExprTree::Node { left, right, info } = tree else {
-        return None;
-    };
-    Some(node_tc(
-        left.labels(),
-        right.labels(),
-        &info.out_dims,
-        log2_sizes,
-    ))
-}
-
-fn max_round_node_tc(tree: &ExprTree, log2_sizes: &[f64]) -> f64 {
-    match tree {
-        ExprTree::Leaf(_) => f64::NEG_INFINITY,
-        ExprTree::Node { left, right, .. } => round_node_tc(tree, log2_sizes)
-            .unwrap_or(f64::NEG_INFINITY)
-            .max(max_round_node_tc(left, log2_sizes))
-            .max(max_round_node_tc(right, log2_sizes)),
-    }
-}
-
-/// Snapshot all nodes within `width_bits` of the highest-cost contraction and
-/// every ancestor on their paths to the root.
-fn heated_round_band(tree: &ExprTree, log2_sizes: &[f64], width_bits: f64) -> HeatedBand {
-    fn build(tree: &ExprTree, log2_sizes: &[f64], threshold: f64) -> HeatedBand {
-        let ExprTree::Node { left, right, .. } = tree else {
-            return HeatedBand::Leaf;
-        };
-        let left_band = build(left, log2_sizes, threshold);
-        let right_band = build(right, log2_sizes, threshold);
-        let in_band = left_band.in_band()
-            || right_band.in_band()
-            || round_node_tc(tree, log2_sizes).is_some_and(|tc| tc >= threshold - 1e-12);
-        HeatedBand::Node {
-            in_band,
-            left: Box::new(left_band),
-            right: Box::new(right_band),
-        }
-    }
-
-    let threshold = max_round_node_tc(tree, log2_sizes) - width_bits;
-    build(tree, log2_sizes, threshold)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn band_reheat_sweep(
-    tree: &mut ExprTree,
-    beta: f64,
-    band_beta: f64,
-    band: &HeatedBand,
-    min_span: usize,
-    log2_sizes: &[f64],
-    rng: &mut rand::rngs::SmallRng,
-    scratch: &mut ScratchSpace,
-    s_lin: &mut f64,
-) -> usize {
-    match tree {
-        ExprTree::Leaf(_) => 1,
-        ExprTree::Node { left, right, .. } => {
-            let (band_left, band_right) = band.children();
-            let left_span = band_reheat_sweep(
-                left, beta, band_beta, band_left, min_span, log2_sizes, rng, scratch, s_lin,
-            );
-            let right_span = band_reheat_sweep(
-                right, beta, band_beta, band_right, min_span, log2_sizes, rng, scratch, s_lin,
-            );
-            let span = left_span + right_span;
-            if span >= min_span {
-                let rules = Rule::applicable_rules(tree, DecompositionType::Tree);
-                if !rules.is_empty() {
-                    let rule = rules[rng.random_range(0..rules.len())];
-                    if let Some(diff) = scratch.rule_diff(tree, rule, log2_sizes, false) {
-                        let dtc = diff.tc1 - diff.tc0;
-                        let effective_beta = if band.in_band() {
-                            beta.min(band_beta)
-                        } else {
-                            beta
-                        };
-                        if dtc <= 0.0 || rng.random::<f64>() < (-effective_beta * dtc).exp() {
-                            *s_lin += f64::exp2(diff.tc1) - f64::exp2(diff.tc0);
-                            apply_rule_mut(tree, rule, diff.new_labels);
-                        }
-                    }
-                }
-            }
-            span
-        }
-    }
-}
-
-fn front_beta(node_log2: f64, schedule: FrontSchedule) -> f64 {
-    let distance = node_log2 - schedule.front_log2;
-    if distance < 0.0 {
-        f64::INFINITY
-    } else if distance < schedule.width_log2 {
-        schedule.beta_warm
-            + (schedule.beta_cold - schedule.beta_warm) * distance / schedule.width_log2
-    } else {
-        schedule.beta_cold
-    }
-}
-
-/// Continuous log-span freeze-out front from attempt-059. Nodes ahead of the
-/// descending front accept only non-regressing moves; the one-octave front
-/// ramps from warm to cold, and nodes behind it remain cold.
-fn continuous_front_sweep(
-    tree: &mut ExprTree,
-    schedule: FrontSchedule,
-    log2_sizes: &[f64],
-    rng: &mut rand::rngs::SmallRng,
-    scratch: &mut ScratchSpace,
-    s_lin: &mut f64,
-) -> usize {
-    match tree {
-        ExprTree::Leaf(_) => 1,
-        ExprTree::Node { left, right, .. } => {
-            let left_span = continuous_front_sweep(left, schedule, log2_sizes, rng, scratch, s_lin);
-            let right_span =
-                continuous_front_sweep(right, schedule, log2_sizes, rng, scratch, s_lin);
-            let span = left_span + right_span;
-            let beta = front_beta((span as f64).log2(), schedule);
-            let rules = Rule::applicable_rules(tree, DecompositionType::Tree);
-            if !rules.is_empty() {
-                let rule = rules[rng.random_range(0..rules.len())];
-                if let Some(diff) = scratch.rule_diff(tree, rule, log2_sizes, false) {
-                    let dtc = diff.tc1 - diff.tc0;
-                    if dtc <= 0.0 || rng.random::<f64>() < (-beta * dtc).exp() {
-                        *s_lin += f64::exp2(diff.tc1) - f64::exp2(diff.tc0);
-                        apply_rule_mut(tree, rule, diff.new_labels);
-                    }
-                }
-            }
-            span
-        }
-    }
-}
-
-/// Band width (in log2 cost bits) grows with tree size:
-/// `(log2(n) - BAND_BITS_LOG_OFFSET).clamp(MIN_BAND_BITS, MAX_BAND_BITS)`.
-const MIN_BAND_BITS: f64 = 1.0;
-const MAX_BAND_BITS: f64 = 4.0;
-const BAND_BITS_LOG_OFFSET: f64 = 7.0;
-
-/// Sweeps per band epoch grow with tree size: `sqrt(n)` clamped to this range.
-const MIN_EPOCH_SWEEPS: f64 = 8.0;
-const MAX_EPOCH_SWEEPS: f64 = 32.0;
-
-/// Warm and cold band beta endpoints grow with the log size; each is capped.
-const BAND_BETA_WARM_BASE: f64 = 0.5;
-const BAND_BETA_WARM_DIVISOR: f64 = 16.0;
-const BAND_BETA_WARM_CAP: f64 = 1.25;
-const BAND_BETA_COLD_BASE: f64 = 4.0;
-const BAND_BETA_COLD_DIVISOR: f64 = 4.0;
-const BAND_BETA_COLD_CAP: f64 = 7.0;
-
-/// Maximum fraction of planned fine-tuning sweeps spent in the band phase.
-const MAX_SWITCH_FRACTION: f64 = 0.40;
-
-/// Half-width of the continuous freeze-out front, in log2 cost bits.
-const FRONT_WIDTH_LOG2: f64 = 1.0;
-
-fn default_round_band_bits(n: usize) -> f64 {
-    ((n as f64).log2() - BAND_BITS_LOG_OFFSET).clamp(MIN_BAND_BITS, MAX_BAND_BITS)
-}
-
-fn default_round_epoch_sweeps(n: usize) -> u64 {
-    (n as f64)
-        .sqrt()
-        .ceil()
-        .clamp(MIN_EPOCH_SWEEPS, MAX_EPOCH_SWEEPS) as u64
-}
-
-fn default_round_band_betas(n: usize) -> (f64, f64) {
-    let log_n = (n.max(2) as f64).log2();
-    (
-        (BAND_BETA_WARM_BASE + log_n / BAND_BETA_WARM_DIVISOR).min(BAND_BETA_WARM_CAP),
-        (BAND_BETA_COLD_BASE + log_n / BAND_BETA_COLD_DIVISOR).min(BAND_BETA_COLD_CAP),
-    )
-}
-
-/// Clamp the requested phase switch to a two-epoch floor and a
-/// [`MAX_SWITCH_FRACTION`] cap. NaN selects the earliest permitted switch;
-/// infinities saturate to the nearest bound.
-fn composite_switch_sweeps(total_planned: u64, epoch_sweeps: u64, fraction: f64) -> u64 {
-    if total_planned == 0 {
-        return 0;
-    }
-    let fraction = if fraction.is_nan() {
-        0.0
-    } else {
-        fraction.clamp(0.0, MAX_SWITCH_FRACTION)
-    };
-    let maximum = ((MAX_SWITCH_FRACTION * total_planned as f64).round() as u64).max(1);
-    let minimum = epoch_sweeps.saturating_mul(2).min(maximum);
-    ((fraction * total_planned as f64).round() as u64).clamp(minimum, maximum)
-}
-
-/// Phase-structured fine tuner: epochal waist-band reheating followed by a
-/// continuous descending freeze-out front.
-#[allow(clippy::too_many_arguments)]
-fn fine_tune_tree_sa_composite_counted<F>(
-    mut tree: ExprTree,
-    log2_sizes: &[f64],
-    betas: &[f64],
-    sweeps_per_span: usize,
-    switch_fraction: f64,
-    score_tree: &F,
-    rng: &mut rand::rngs::SmallRng,
-    nedge: usize,
-) -> (ExprTree, ExprTree, u64)
-where
-    F: Fn(&ExprTree) -> f64,
-{
-    let mut best = tree.clone();
-    let mut best_score = score_tree(&best);
-    let mut scratch = ScratchSpace::new(nedge);
-    let mut s_lin = f64::exp2(tree_complexity(&tree, log2_sizes).0);
-    let mut sweeps_total = 0_u64;
-
-    let n = tree.leaf_count();
-    let spans = span_ladder(n);
-
-    if !betas.is_empty() {
-        let epoch_sweeps = default_round_epoch_sweeps(n);
-        let planned = (sweeps_per_span as u64).saturating_mul(spans.len() as u64);
-        let switch = composite_switch_sweeps(planned, epoch_sweeps, switch_fraction);
-        let band_bits = default_round_band_bits(n);
-        let (band_beta_lo, band_beta_hi) = default_round_band_betas(n);
-        let beta_warm = betas.iter().copied().fold(f64::INFINITY, f64::min);
-        let beta_cold = betas.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let denominator = sweeps_per_span.saturating_sub(1).max(1);
-        let mut phase_sweeps = 0_u64;
-
-        for (level, &span) in spans.iter().enumerate() {
-            // The finest level freezes out to a span of 1: every level, the
-            // last one included, ends in the continuous front once the switch
-            // has been crossed.
-            let next_span = spans.get(level + 1).copied().unwrap_or(1);
-            let mut sweep = 0usize;
-            while sweep < sweeps_per_span {
-                let epoch_end = sweep
-                    .saturating_add(epoch_sweeps as usize)
-                    .min(sweeps_per_span);
-                let band = (phase_sweeps < switch)
-                    .then(|| heated_round_band(&tree, log2_sizes, band_bits));
-                let epoch_start = sweep;
-                let epoch_denominator = epoch_end.saturating_sub(epoch_start + 1).max(1);
-                while sweep < epoch_end {
-                    let beta_index = sweep * (betas.len() - 1) / denominator;
-                    let beta = betas[beta_index];
-                    let band_progress = (sweep - epoch_start) as f64 / epoch_denominator as f64;
-                    let band_beta = band_beta_lo + (band_beta_hi - band_beta_lo) * band_progress;
-                    match band.as_ref() {
-                        Some(band) if phase_sweeps < switch => {
-                            band_reheat_sweep(
-                                &mut tree,
-                                beta,
-                                band_beta,
-                                band,
-                                span,
-                                log2_sizes,
-                                rng,
-                                &mut scratch,
-                                &mut s_lin,
-                            );
-                        }
-                        _ => {
-                            let progress = sweep as f64 / denominator as f64;
-                            let start = (span as f64).log2();
-                            let end = (next_span as f64).log2();
-                            continuous_front_sweep(
-                                &mut tree,
-                                FrontSchedule {
-                                    front_log2: start + (end - start) * progress,
-                                    width_log2: FRONT_WIDTH_LOG2,
-                                    beta_warm,
-                                    beta_cold,
-                                },
-                                log2_sizes,
-                                rng,
-                                &mut scratch,
-                                &mut s_lin,
-                            );
-                        }
-                    }
-                    sweeps_total += 1;
-                    phase_sweeps += 1;
-                    let candidate_score = score_tree(&tree);
-                    if candidate_score < best_score {
-                        best_score = candidate_score;
-                        best = tree.clone();
-                    }
-                    sweep += 1;
-                }
-            }
-            s_lin = f64::exp2(tree_complexity(&tree, log2_sizes).0);
-        }
-    }
-    (best, tree, sweeps_total)
-}
-
-/// Run TreeSA with a root-level mixture of local sweeps and global surgery
-/// proposals. Surgery replaces a sweep, uses the current beta, and never
-/// changes or restarts the cooling schedule.
-#[allow(clippy::too_many_arguments)]
-fn optimize_tree_sa_mixed<R: Rng>(
-    mut tree: ExprTree,
-    log2_sizes: &[f64],
-    betas: &[f64],
-    niters: usize,
-    score: &ScoreFunction,
-    decomp: DecompositionType,
-    rng: &mut R,
-    nedge: usize,
-    surgery: &WaistUpdate,
-    surgery_probability: f64,
-) -> ExprTree {
-    let log2_rw_weight = if score.rw_weight > 0.0 {
-        score.rw_weight.log2()
-    } else {
-        f64::NEG_INFINITY
-    };
-    let mut scratch = ScratchSpace::new(nedge);
-
-    for &beta in betas {
-        for _ in 0..niters {
-            if rng.random::<f64>() < surgery_probability {
-                if let Some(candidate) = surgery.propose(&tree, rng) {
-                    let before = tree_complexity(&tree, log2_sizes);
-                    let after = tree_complexity(&candidate, log2_sizes);
-                    let d_energy = surgery_energy_difference(
-                        before,
-                        after,
-                        score.sc_target,
-                        score.sc_weight,
-                        log2_rw_weight,
-                    );
-                    if rng.random::<f64>() < (-beta * d_energy).exp() {
-                        tree = candidate;
-                        scratch = ScratchSpace::new(nedge);
-                    }
-                }
-            } else {
-                optimize_subtree_mut(
-                    &mut tree,
-                    beta,
-                    log2_sizes,
-                    score.sc_target,
-                    score.sc_weight,
-                    log2_rw_weight,
-                    decomp,
-                    rng,
-                    &mut scratch,
-                );
-            }
-        }
-    }
-    tree
-}
-
-/// Whole-tree analogue of TreeSA's local rewrite energy difference.
-///
-/// Complexity values stay in log2 units. In particular, this must not call
-/// `ScoreFunction::evaluate`, whose linear `2^tc` scale is not the scale to
-/// which TreeSA's beta schedule is calibrated.
-#[inline]
-fn surgery_energy_difference(
-    before: (f64, f64, f64),
-    after: (f64, f64, f64),
-    sc_target: f64,
-    sc_weight: f64,
-    log2_rw_weight: f64,
-) -> f64 {
-    let primary = |(tc, _, rw): (f64, f64, f64)| {
-        if log2_rw_weight > f64::NEG_INFINITY {
-            fast_log2sumexp2(tc, log2_rw_weight + rw)
-        } else {
-            tc
-        }
-    };
-    let mut d_energy = primary(after) - primary(before);
-    if before.1.max(after.1) > sc_target {
-        d_energy += sc_weight * (after.1 - before.1);
-    }
-    d_energy
-}
-
 /// Optimize a subtree recursively using simulated annealing (in-place mutation).
 /// Matches Julia's `optimize_subtree!` exactly:
 /// 1. Try mutation at current node first
@@ -1363,118 +668,16 @@ fn get_child_labels<L: Label>(nested: &NestedEinsum<L>, original_ixs: &[Vec<L>])
 
 /// Optimize an EinCode using TreeSA.
 ///
-/// By default this runs the full pipeline: structural simplification
-/// ([`crate::preprocess::simplify`]), the annealing trial loop on the reduced
-/// network, optional interleaved anneal–surgery rounds, and splice-back —
-/// controlled by [`TreeSA::preprocess`]. A positive
-/// [`TreeSA::surgery_iters`] runs those rounds
-/// ([`anneal_refine_rounds`], the paper's Algorithm 1) on the reduced network
-/// before splice-back: each round is one waist-surgery iteration followed by a
-/// cold specified-tree fine-tuning pass. Running surgery before splice-back is
-/// essential: the paper's FM cut
-/// search and side rebuilds operate on the simplified tensor hypergraph, not on
-/// the restored full graph. After splice-back, the candidate is compared with
-/// the rounds-off tree on the original network, so the result is never worse
-/// than with `surgery_iters = 0` under the configured [`TreeSA::score`]. The
-/// whole pipeline is fully deterministic (rounds are counted, never timed).
-///
-/// [`TreeSA::preprocess`] is automatically treated as disabled whenever
-/// [`TreeSA::decomposition_type`] is [`DecompositionType::Path`], even if the
-/// field was manually set to `true`: [`crate::preprocess::splice`] is
-/// decomposition-agnostic and can turn a path decomposition into a
-/// non-path tree (see the doc comment on [`TreeSA::path`]).
-/// [`TreeSA::surgery_iters`] is skipped in exactly the same case and for the
-/// same reason: neither the surgery step nor the specified-tree fine tuning is
-/// path-preserving, so a `Path` config always returns the plain annealed
-/// path regardless of how many rounds were requested.
+/// Runs `ntrials` independent annealing trials in parallel and returns the
+/// trial with the best configured [`TreeSA::score`]. For structural
+/// simplification before annealing, compose with [`crate::preprocess`]
+/// explicitly (e.g. [`crate::preprocess::simplify_then_optimize`]).
 pub fn optimize_treesa<L: Label>(
     code: &EinCode<L>,
     size_dict: &HashMap<L, usize>,
     config: &TreeSA,
 ) -> Option<NestedEinsum<L>> {
-    optimize_treesa_with_seed(code, size_dict, config, 42)
-}
-
-/// Optimize an [`EinCode`] with TreeSA using a caller-selected trial RNG seed.
-///
-/// This is identical to [`optimize_treesa`] except that trial `i` starts from
-/// `seed + i` instead of the historical `42 + i`. It is intended for matched,
-/// reproducible experimental repetitions; [`optimize_treesa`] and all
-/// [`TreeSA`] defaults remain unchanged.
-///
-/// # Example
-///
-/// ```
-/// use omeco::treesa::optimize_treesa_seeded;
-/// use omeco::{EinCode, TreeSA};
-/// use std::collections::HashMap;
-///
-/// let code = EinCode::new(vec![vec!['i', 'j'], vec!['j', 'k']], vec!['i', 'k']);
-/// let sizes: HashMap<char, usize> = [('i', 2), ('j', 4), ('k', 2)].into();
-/// let first = optimize_treesa_seeded(&code, &sizes, &TreeSA::fast(), 7000).unwrap();
-/// let again = optimize_treesa_seeded(&code, &sizes, &TreeSA::fast(), 7000).unwrap();
-/// assert_eq!(first.leaf_indices(), again.leaf_indices());
-/// ```
-pub fn optimize_treesa_seeded<L: Label>(
-    code: &EinCode<L>,
-    size_dict: &HashMap<L, usize>,
-    config: &TreeSA,
-    seed: u64,
-) -> Option<NestedEinsum<L>> {
-    optimize_treesa_with_seed(code, size_dict, config, seed)
-}
-
-fn optimize_treesa_with_seed<L: Label>(
-    code: &EinCode<L>,
-    size_dict: &HashMap<L, usize>,
-    config: &TreeSA,
-    seed: u64,
-) -> Option<NestedEinsum<L>> {
-    let preprocess = config.preprocess && config.decomposition_type != DecompositionType::Path;
-    if preprocess {
-        let simplified = simplify(code, size_dict);
-        let reduced = optimize_treesa_core_seeded(&simplified.code, size_dict, config, seed)?;
-        if config.surgery_iters > 0 {
-            let candidate = anneal_refine_rounds(
-                &reduced,
-                &simplified.code,
-                size_dict,
-                config,
-                config.surgery_iters,
-                &RoundsOptions::default(),
-            )
-            .0;
-            let baseline = splice(&reduced, &simplified.subtrees);
-            let candidate = splice(&candidate, &simplified.subtrees);
-            let score_original = |tree: &NestedEinsum<L>| {
-                let cc = crate::contraction_complexity(tree, size_dict, &code.ixs);
-                config.score.evaluate(cc.tc, cc.sc, cc.rwc)
-            };
-            return Some(if score_original(&candidate) < score_original(&baseline) {
-                candidate
-            } else {
-                baseline
-            });
-        }
-        return Some(splice(&reduced, &simplified.subtrees));
-    }
-
-    let tree = optimize_treesa_core_seeded(code, size_dict, config, seed)?;
-    if config.surgery_iters > 0 && config.decomposition_type != DecompositionType::Path {
-        return Some(
-            anneal_refine_rounds(
-                &tree,
-                code,
-                size_dict,
-                config,
-                config.surgery_iters,
-                &RoundsOptions::default(),
-            )
-            .0,
-        );
-    }
-
-    Some(tree)
+    optimize_treesa_core(code, size_dict, config)
 }
 
 /// Run `f` on `pool`, or on the current (global) pool if it could not be built.
@@ -1540,32 +743,15 @@ fn trial_stack_size(num_tensors: usize) -> usize {
     num_tensors.saturating_mul(PER_TENSOR).clamp(MIN, MAX)
 }
 
-/// Test-only wrapper around [`optimize_treesa_core_seeded`] with the historical
-/// trial seed base `42`.
-#[cfg(test)]
+/// Bare TreeSA trial loop.
+///
+/// Trial `i` seeds its RNG from the historical base `42 + i`.
 fn optimize_treesa_core<L: Label>(
     code: &EinCode<L>,
     size_dict: &HashMap<L, usize>,
     config: &TreeSA,
 ) -> Option<NestedEinsum<L>> {
-    optimize_treesa_core_seeded(code, size_dict, config, 42)
-}
-
-/// Bare TreeSA trial loop, without the structural-simplification front-end.
-///
-/// Used by [`optimize_treesa`] / [`optimize_treesa_seeded`] when
-/// [`TreeSA::preprocess`] is `false`, and by the preprocessed path to optimize
-/// the already-reduced network. Trial `i` seeds its RNG from `seed + i`.
-fn optimize_treesa_core_seeded<L: Label>(
-    code: &EinCode<L>,
-    size_dict: &HashMap<L, usize>,
-    config: &TreeSA,
-    seed: u64,
-) -> Option<NestedEinsum<L>> {
-    assert!(
-        config.surgery_probability.is_finite() && (0.0..=1.0).contains(&config.surgery_probability),
-        "surgery probability must be finite and in [0, 1]"
-    );
+    const SEED_BASE: u64 = 42;
     if code.num_tensors() == 0 {
         return None;
     }
@@ -1583,10 +769,6 @@ fn optimize_treesa_core_seeded<L: Label>(
         .collect();
     let int_ixs = convert_to_int_indices(&code.ixs, &label_map);
     let int_iy: Vec<usize> = code.iy.iter().map(|l| label_map[l]).collect();
-    let surgery = (config.surgery_probability > 0.0
-        && config.decomposition_type == DecompositionType::Tree)
-        .then(|| WaistUpdate::new(&int_ixs, &int_iy, &log2_sizes));
-
     // Run parallel trials on a pool whose worker stacks are sized for this
     // network (issue #29). The tree walks below — conversion, complexity,
     // and the SA cost model — recurse once per tree level, and a contraction
@@ -1615,7 +797,7 @@ fn optimize_treesa_core_seeded<L: Label>(
                 // Use thread-local RNG seeded with trial index for reproducibility
                 use rand::SeedableRng;
                 let mut rng =
-                    rand::rngs::SmallRng::seed_from_u64(seed.wrapping_add(trial_idx as u64));
+                    rand::rngs::SmallRng::seed_from_u64(SEED_BASE.wrapping_add(trial_idx as u64));
 
                 // Initialize tree
                 let tree = match config.initializer {
@@ -1640,33 +822,16 @@ fn optimize_treesa_core_seeded<L: Label>(
                     ),
                 };
 
-                // Optimize. A configured surgery rule replaces local sweeps at
-                // the current beta; it never starts a separate anneal.
-                let optimized = if let Some(surgery) = &surgery {
-                    optimize_tree_sa_mixed(
-                        tree,
-                        &log2_sizes,
-                        &config.betas,
-                        config.niters,
-                        &config.score,
-                        config.decomposition_type,
-                        &mut rng,
-                        nedge,
-                        surgery,
-                        config.surgery_probability,
-                    )
-                } else {
-                    optimize_tree_sa(
-                        tree,
-                        &log2_sizes,
-                        &config.betas,
-                        config.niters,
-                        &config.score,
-                        config.decomposition_type,
-                        &mut rng,
-                        nedge,
-                    )
-                };
+                let optimized = optimize_tree_sa(
+                    tree,
+                    &log2_sizes,
+                    &config.betas,
+                    config.niters,
+                    &config.score,
+                    config.decomposition_type,
+                    &mut rng,
+                    nedge,
+                );
 
                 // Convert with openedges for correct root output (issue #13) and
                 // score the trial by the tree as it will be emitted: the
@@ -1786,393 +951,6 @@ pub fn warm_exprtree_to_nested<L: Label>(
     labels: &[L],
 ) -> NestedEinsum<L> {
     expr_tree_to_nested(tree, &code.ixs, labels, &code.iy)
-}
-
-/// Diagnostics from an [`anneal_refine_rounds`] run.
-///
-/// Not exhaustive: downstream code must construct it via
-/// [`anneal_refine_rounds`] and match with `..`, so future metrics can be
-/// added without breaking compilation.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct RoundsReport {
-    /// Number of interleaved rounds actually executed. Smaller than the
-    /// requested `rounds` when the loop stops early (the incumbent tree
-    /// degenerated to something that cannot be fine-tuned, e.g. a bare leaf).
-    pub rounds_run: u64,
-    /// Index of the round during which the returned best tree was produced —
-    /// by either that round's surgery step or its fine tuner, whichever won — or
-    /// [`u64::MAX`] if no round improved on the seed. It does not imply the
-    /// winner was produced by fine tuning; the surgery tree itself can be the
-    /// best of the run.
-    pub best_round: u64,
-    /// Score of the raw fine-tuning endpoint in each executed round. This
-    /// diagnostic may increase; the endpoint is retained only if it improves
-    /// the round incumbent.
-    pub round_scores: Vec<f64>,
-    /// Per-round time-complexity trace, including the raw fine-tuning endpoint
-    /// and the retained incumbent used by the next round.
-    pub round_trace: Vec<RoundTrace>,
-    /// Total number of waist-surgery iterations attempted across all rounds
-    /// (sum of [`crate::waist_surgery::WaistReport::surgery_calls`]).
-    pub surgery_calls_total: u64,
-    /// Total sweeps executed by all fine-tuning trials.
-    pub fine_tune_sweeps_total: u64,
-}
-
-/// Fine-tuning schedule used by [`anneal_refine_rounds`].
-///
-/// [`RoundsSchedule::Cold`] is the historical coarse-to-fine, span-gated cold
-/// pass and remains the default. [`RoundsSchedule::BandReheatThenFront`] is the
-/// opt-in phase-structured schedule validated by autoresearch attempts
-/// 061/059/062: it first reheats contraction nodes within a size-dependent
-/// number of cost bits of the current waist, including their root paths, then
-/// switches to a continuous descending log-span freeze-out front.
-///
-/// # Example
-///
-/// ```
-/// use omeco::treesa::RoundsSchedule;
-///
-/// assert_eq!(RoundsSchedule::default(), RoundsSchedule::Cold);
-/// let composite = RoundsSchedule::BandReheatThenFront {
-///     switch_fraction: 0.25,
-/// };
-/// assert_ne!(composite, RoundsSchedule::Cold);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub enum RoundsSchedule {
-    /// Historical cold specified-tree fine tuning. This path retains the exact
-    /// proposal order, beta selection, RNG consumption, and returned bytes.
-    #[default]
-    Cold,
-    /// Reheat the current waist band, then freeze out progressively finer spans.
-    ///
-    /// `switch_fraction` is clamped to `[0, 0.40]`, after which the actual
-    /// switch is further constrained to occur no earlier than two band epochs
-    /// and no later than 40% of the planned fine-tuning sweeps. NaN selects the
-    /// earliest permitted switch and infinities saturate to the nearest bound.
-    BandReheatThenFront {
-        /// Requested fraction of planned fine-tuning sweeps spent in the band
-        /// phase before switching to the continuous front.
-        switch_fraction: f64,
-    },
-}
-
-/// Options for [`anneal_refine_rounds`].
-///
-/// The default runs one warm-restricted, root-scoped waist-surgery call before
-/// each cold fine-tuning pass. Set [`RoundsOptions::surgery`] to `false` for
-/// the matched cold-only control.
-///
-/// # Example
-///
-/// ```
-/// use omeco::treesa::RoundsOptions;
-/// use omeco::waist_surgery::SurgeryScope;
-///
-/// let cold_only = RoundsOptions {
-///     surgery: false,
-///     scope: SurgeryScope::Local,
-///     ..RoundsOptions::default()
-/// };
-/// assert!(!cold_only.surgery);
-/// ```
-#[derive(Clone, Debug, PartialEq)]
-pub struct RoundsOptions {
-    /// Run the waist-surgery call at the start of each round.
-    pub surgery: bool,
-    /// Where surgery operates.
-    pub scope: SurgeryScope,
-    /// Fine-tuning schedule applied after the optional surgery call.
-    pub schedule: RoundsSchedule,
-}
-
-impl Default for RoundsOptions {
-    fn default() -> Self {
-        Self {
-            surgery: true,
-            scope: SurgeryScope::default(),
-            schedule: RoundsSchedule::default(),
-        }
-    }
-}
-
-/// One interleaved surgery/fine-tuning round in log2 time-complexity units.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RoundTrace {
-    /// Zero-based round index.
-    pub round: u64,
-    /// Retained incumbent before surgery.
-    pub tc_before: f64,
-    /// Configured TreeSA score of the retained incumbent before surgery.
-    pub score_before: f64,
-    /// Candidate after the surgery step (equal to `tc_before` if rejected).
-    pub tc_after_surgery: f64,
-    /// Raw endpoint of the round's fine-tuning pass, whether retained or
-    /// rejected.
-    /// The field keeps its historical `anneal` name for artifact compatibility.
-    pub tc_after_anneal: f64,
-    /// Best of the round incumbent, surgery candidate, and all sweep
-    /// checkpoints observed during fine tuning, reported in time-complexity
-    /// units. This can rise when the configured multi-objective score improves
-    /// by reducing its space or read-write term.
-    pub tc_retained: f64,
-    /// Configured TreeSA score of the incumbent retained for the next round.
-    /// Unlike `tc_retained`, this is guaranteed not to exceed `score_before`.
-    pub score_retained: f64,
-    /// Whether waist surgery accepted a rebuilt tree in this round.
-    pub surgery_accepted: bool,
-    /// Exact cut-space comparison made by this round's surgery call.
-    pub waist: Option<crate::waist_surgery::WaistCallTrace>,
-}
-
-/// Deterministic interleaved anneal–surgery loop (the paper's Algorithm 1).
-///
-/// Each round applies one waist-surgery iteration
-/// ([`crate::waist_surgery::refine_capped`]) to the retained incumbent and
-/// then runs a cold fine-tuning pass over the surgical result. Fine tuning uses
-/// at most 15 stratified levels from the configured schedule with `β >= 1`, at
-/// most 30 span-gated sweeps per coarse-to-fine span, and at most three
-/// deterministic serial trials. Custom schedules containing no `β >= 1` are
-/// retained verbatim.
-///
-/// # Incumbent ratchet
-///
-/// Even cold fine tuning may finish at a worse tree. That endpoint is recorded in
-/// [`RoundsReport::round_scores`] and [`RoundsReport::round_trace`], but it does
-/// not replace the incumbent unless it improves [`TreeSA::score`]. Round `r + 1`
-/// starts from the best configured-score candidate among round `r`'s input,
-/// surgery result, and best sweep checkpoint observed during fine tuning. This
-/// matches the paper's `Anneal(T, C_outer)` contract: annealing returns its best
-/// retained tree. With a multi-objective score, the retained tree's `tc` can
-/// rise when another weighted term improves; [`RoundTrace::score_retained`] is
-/// the monotone ratchet diagnostic.
-///
-/// # Never worse, monotone in `rounds`
-///
-/// The *returned* tree is the best configured-score tree seen anywhere in the
-/// run, including the `seed` itself and each round's post-surgery,
-/// pre-fine-tuning tree. Consequently the result is never worse than `seed`
-/// under [`TreeSA::score`], and — because rounds are chained deterministically —
-/// running `n + 1` rounds is always equal or better than running `n` under that
-/// same score.
-///
-/// # Configuration used
-///
-/// Four fields of `config` are read: [`TreeSA::betas`], [`TreeSA::niters`],
-/// [`TreeSA::ntrials`] and [`TreeSA::score`]. Fine tuning caps `niters` at 30
-/// and `ntrials` at three. [`TreeSA::preprocess`], [`TreeSA::surgery_iters`]
-/// and [`TreeSA::decomposition_type`] are **ignored**: the function takes its
-/// seed and network as given and fixes surgery at one iteration per round.
-///
-/// # Not path-preserving
-///
-/// The fine-tuning step applies binary-tree moves, and waist surgery
-/// rebuilds subtrees in a way that is not path-preserving, so the returned tree
-/// is a general (tree) decomposition **regardless of
-/// `config.decomposition_type`** — passing a [`TreeSA::path`] config does not
-/// yield a path decomposition, and a path-decomposed `seed` will generally come
-/// back as a non-path tree. Callers who need the path guarantee must not use
-/// this function; [`optimize_treesa`] auto-skips the rounds loop for
-/// [`DecompositionType::Path`] configs.
-///
-/// # Determinism
-///
-/// Fully reproducible: each fine-tuning trial has a fixed seed derived from its
-/// round and trial indices, and surgery is capped by iteration count with a
-/// [`std::time::Duration::MAX`] budget, so no wall-clock deadline can ever
-/// trigger and results never depend on machine speed. Two runs with the same
-/// inputs return byte-identical trees and reports.
-///
-/// # Cost
-///
-/// A default fine-tuning trial uses 30 sweeps at each level of a halving span
-/// ladder from `ceil(n / 30)` to 2; three serial trials therefore use 450
-/// sweeps at `n = 761`, versus 15,000 sweeps for one default cold-start trial.
-/// Total time scales linearly in `rounds`.
-///
-/// # Panics
-///
-/// Panics if `size_dict` is missing a label appearing in `code` — the same
-/// completeness requirement as [`optimize_treesa`].
-///
-/// # Controls
-///
-/// With `opts.surgery == false`, every round runs the same cold fine-tuning
-/// trials and ratchet but skips surgery; surgery trace fields remain empty and
-/// [`RoundsReport::surgery_calls_total`] remains zero. Set
-/// [`RoundsOptions::schedule`] to [`RoundsSchedule::BandReheatThenFront`] to
-/// opt into the phase-structured composite pass; [`RoundsSchedule::Cold`]
-/// preserves the historical fine tuner and RNG stream exactly.
-///
-/// # Example
-///
-/// ```
-/// use omeco::treesa::{anneal_refine_rounds, RoundsOptions};
-/// use omeco::{optimize_code, EinCode, GreedyMethod, TreeSA};
-/// use std::collections::HashMap;
-///
-/// let code = EinCode::new(
-///     vec![vec!['i', 'j'], vec!['j', 'k'], vec!['k', 'l']],
-///     vec!['i', 'l'],
-/// );
-/// let sizes: HashMap<char, usize> = [('i', 4), ('j', 8), ('k', 8), ('l', 4)].into();
-/// let seed = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
-/// let (tree, report) = anneal_refine_rounds(&seed, &code, &sizes, &TreeSA::fast(), 2, &RoundsOptions::default());
-/// assert_eq!(tree.leaf_count(), 3);
-/// assert_eq!(report.rounds_run, 2);
-/// ```
-pub fn anneal_refine_rounds<L: Label>(
-    seed: &NestedEinsum<L>,
-    code: &EinCode<L>,
-    size_dict: &HashMap<L, usize>,
-    config: &TreeSA,
-    rounds: u64,
-    opts: &RoundsOptions,
-) -> (NestedEinsum<L>, RoundsReport) {
-    use rand::SeedableRng;
-    let score_of = |t: &NestedEinsum<L>| {
-        let cc = crate::contraction_complexity(t, size_dict, &code.ixs);
-        config.score.evaluate(cc.tc, cc.sc, cc.rwc)
-    };
-    let mut best = seed.clone();
-    let mut best_score = score_of(&best);
-    let mut trajectory = seed.clone();
-    let mut report = RoundsReport {
-        rounds_run: 0,
-        best_round: u64::MAX,
-        round_scores: Vec::new(),
-        round_trace: Vec::new(),
-        surgery_calls_total: 0,
-        fine_tune_sweeps_total: 0,
-    };
-    let fine_betas = fine_tune_beta_schedule(&config.betas);
-    let fine_niters = config.niters.min(30);
-    let fine_trials = config.ntrials.clamp(1, 3);
-    for r in 0..rounds {
-        let tc_before = crate::contraction_complexity(&trajectory, size_dict, &code.ixs).tc;
-        let incumbent_score = score_of(&trajectory);
-        let (t_surg, wr, waist_trace) = if opts.surgery {
-            let surgery_seed = 0x0000_0054_c0ff_ee00_u64.wrapping_add(r);
-            refine_capped_seeded_with_trace_opts(
-                &trajectory,
-                code,
-                size_dict,
-                std::time::Duration::MAX,
-                1,
-                surgery_seed,
-                SurgeryOptions { scope: opts.scope },
-            )
-        } else {
-            (
-                trajectory.clone(),
-                crate::waist_surgery::WaistReport {
-                    n_original: code.num_tensors(),
-                    surgery_calls: 0,
-                    cheaper_cuts: 0,
-                    rebuild_attempts: 0,
-                    rebuild_accepts: 0,
-                    waist_min_hits: 0,
-                },
-                None,
-            )
-        };
-        report.surgery_calls_total += wr.surgery_calls;
-        // The fine-tuning arguments are hoisted into single-line bindings so
-        // that the call itself is on one line: coverage instrumentation
-        // attributes a multi-line statement to its continuation lines, which
-        // then report as unreached even though the statement runs every round.
-        // Returning early (rather than breaking) out of the same-shaped match
-        // is part of that: the returned tuple is real work on a line a bare
-        // `break` would leave without any instructions of its own.
-        let ctx = match prepare_warm_anneal(code, size_dict, &t_surg) {
-            Some(ctx) => ctx,
-            None => return (best, report),
-        };
-        let (start, log2, nedge) = (ctx.tree, ctx.log2_sizes, ctx.nedge);
-        let (betas, niters) = (&fine_betas, fine_niters);
-        let emitted_score = |candidate: &ExprTree| {
-            let nested = warm_exprtree_to_nested(candidate, code, &ctx.labels);
-            score_of(&nested)
-        };
-        let mut best_fine_tuned: Option<(NestedEinsum<L>, f64, f64, f64)> = None;
-        for trial in 0..fine_trials {
-            let seed = 0xA55E_u64 + r * fine_trials as u64 + trial as u64;
-            let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
-            let (fine_tuned, endpoint, sweeps) = match opts.schedule {
-                RoundsSchedule::Cold => fine_tune_tree_sa_counted(
-                    start.clone(),
-                    &log2,
-                    betas,
-                    niters,
-                    &emitted_score,
-                    &mut rng,
-                    nedge,
-                ),
-                RoundsSchedule::BandReheatThenFront { switch_fraction } => {
-                    fine_tune_tree_sa_composite_counted(
-                        start.clone(),
-                        &log2,
-                        betas,
-                        niters,
-                        switch_fraction,
-                        &emitted_score,
-                        &mut rng,
-                        nedge,
-                    )
-                }
-            };
-            report.fine_tune_sweeps_total += sweeps;
-            let candidate = warm_exprtree_to_nested(&fine_tuned, code, &ctx.labels);
-            let candidate_score = score_of(&candidate);
-            let endpoint = warm_exprtree_to_nested(&endpoint, code, &ctx.labels);
-            let endpoint_score = score_of(&endpoint);
-            let endpoint_tc = crate::contraction_complexity(&endpoint, size_dict, &code.ixs).tc;
-            if best_fine_tuned
-                .as_ref()
-                .map_or(true, |(_, incumbent, _, _)| candidate_score < *incumbent)
-            {
-                best_fine_tuned = Some((candidate, candidate_score, endpoint_score, endpoint_tc));
-            }
-        }
-        let Some((cand, cand_score, endpoint_score, tc_after_anneal)) = best_fine_tuned else {
-            return (best, report);
-        };
-        let surg_score = score_of(&t_surg);
-        let tc_after_surgery = crate::contraction_complexity(&t_surg, size_dict, &code.ixs).tc;
-
-        let mut retained = trajectory;
-        let mut retained_score = incumbent_score;
-        if surg_score < retained_score {
-            retained_score = surg_score;
-            retained = t_surg;
-        }
-        if cand_score < retained_score {
-            retained_score = cand_score;
-            retained = cand;
-        }
-        if retained_score < best_score {
-            best_score = retained_score;
-            best = retained.clone();
-            report.best_round = r;
-        }
-        report.round_scores.push(endpoint_score);
-        report.round_trace.push(RoundTrace {
-            round: r,
-            tc_before,
-            score_before: incumbent_score,
-            tc_after_surgery,
-            tc_after_anneal,
-            tc_retained: crate::contraction_complexity(&retained, size_dict, &code.ixs).tc,
-            score_retained: retained_score,
-            surgery_accepted: wr.rebuild_accepts > 0,
-            waist: waist_trace,
-        });
-        report.rounds_run = r + 1;
-        trajectory = retained;
-    }
-    (best, report)
 }
 
 #[cfg(test)]
@@ -2336,9 +1114,6 @@ mod tests {
                 score: ScoreFunction::default(),
                 decomposition_type: DecompositionType::Tree,
                 initializer: Initializer::Random,
-                preprocess: false,
-                surgery_iters: 0,
-                surgery_probability: 0.0,
             };
             let returned = optimize_treesa(&code, &size_dict, &config).unwrap();
             let cc = contraction_complexity(&returned, &size_dict, &code.ixs);
@@ -3087,7 +1862,7 @@ mod tests {
 
     #[test]
     fn test_prepare_warm_anneal_roundtrip() {
-        use crate::{contraction_complexity, optimize_code, GreedyMethod};
+        use crate::{contraction_complexity, GreedyMethod};
         let code = EinCode::new(
             vec![
                 vec!['i', 'j'],
@@ -3098,7 +1873,7 @@ mod tests {
             vec!['i', 'm'],
         );
         let sizes: HashMap<char, usize> = [('i', 4), ('j', 8), ('k', 8), ('l', 8), ('m', 4)].into();
-        let seed = optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
+        let seed = crate::optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
         let ctx = prepare_warm_anneal(&code, &sizes, &seed).unwrap();
         assert_eq!(ctx.tree.leaf_count(), 4);
         assert_eq!(ctx.labels.len(), ctx.log2_sizes.len());
@@ -3182,57 +1957,6 @@ mod tests {
         let sizes: HashMap<char, usize> = [('i', 4), ('j', 4)].into();
         let seed: NestedEinsum<char> = NestedEinsum::leaf(0);
         assert!(prepare_warm_anneal(&code, &sizes, &seed).is_none());
-    }
-
-    #[test]
-    fn test_treesa_pipeline_defaults() {
-        let config = TreeSA::default();
-        assert!(config.preprocess);
-        assert_eq!(config.surgery_iters, 0);
-        assert_eq!(config.surgery_probability, 0.0);
-        let fast = TreeSA::fast();
-        assert!(fast.preprocess);
-        assert_eq!(fast.surgery_iters, 0);
-        assert_eq!(fast.surgery_probability, 0.0);
-        let tuned = TreeSA::default()
-            .with_preprocess(false)
-            .with_surgery_iters(30)
-            .with_surgery_probability(0.05);
-        assert!(!tuned.preprocess);
-        assert_eq!(tuned.surgery_iters, 30);
-        assert_eq!(tuned.surgery_probability, 0.05);
-    }
-
-    /// Pins the preset-level preprocess contract: `TreeSA::default()` (and
-    /// hence `TreeSA::fast()`, which builds on it) opts into the
-    /// simplify/splice front-end, while `TreeSA::path()` opts out because
-    /// splice does not preserve the path-decomposition guarantee (see the
-    /// doc comment on `TreeSA::path`, and
-    /// `test_path_decomposition_random_graph_n50` in `lib.rs` for the
-    /// end-to-end regression coverage).
-    #[test]
-    fn test_preprocess_default_wiring_per_preset() {
-        assert!(TreeSA::default().preprocess);
-        assert!(!TreeSA::path().preprocess);
-    }
-
-    #[test]
-    fn test_default_pipeline_preprocess_preserves_interfaces() {
-        // Matrix chain: simplify collapses it; the spliced tree must keep all leaves.
-        let code = EinCode::new(
-            vec![
-                vec!['a', 'b'],
-                vec!['b', 'c'],
-                vec!['c', 'd'],
-                vec!['d', 'e'],
-            ],
-            vec!['a', 'e'],
-        );
-        let sizes: HashMap<char, usize> = [('a', 2), ('b', 2), ('c', 2), ('d', 2), ('e', 2)].into();
-        let tree = optimize_treesa(&code, &sizes, &TreeSA::fast()).unwrap();
-        assert_eq!(tree.leaf_count(), 4);
-        let cc = crate::contraction_complexity(&tree, &sizes, &code.ixs);
-        assert!(cc.tc.is_finite());
     }
 
     /// A brick-wall circuit amplitude network: `|0>` boundary tensors, rank-4
@@ -3331,7 +2055,6 @@ mod tests {
             ntrials: 4,
             niters: 1,
             betas: vec![1.0],
-            preprocess: false,
             ..TreeSA::default()
         };
         let tree = optimize_treesa(&code, &sizes, &config).expect("must not crash");
@@ -3469,749 +2192,6 @@ mod tests {
         let _ = sizes;
     }
 
-    /// Loader for the shared benchmark graph JSON (`{ "ixs", "iy", "sizes" }`,
-    /// as read by `omeco/examples/benchmark.rs`), not the `edge_list` schema
-    /// used only by `reg3_220.json` (see `test_reg3_220_treesa` in `lib.rs`).
-    fn load_benchmark_graph(name: &str) -> (EinCode<usize>, HashMap<usize, usize>) {
-        let graph_json =
-            std::fs::read_to_string(format!("../benchmarks/graphs/{name}.json")).unwrap();
-        let graph: serde_json::Value = serde_json::from_str(&graph_json).unwrap();
-        let ixs: Vec<Vec<usize>> = graph["ixs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|ix| {
-                ix.as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|l| l.as_u64().unwrap() as usize)
-                    .collect()
-            })
-            .collect();
-        let iy: Vec<usize> = graph["iy"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|l| l.as_u64().unwrap() as usize)
-            .collect();
-        let sizes: HashMap<usize, usize> = graph["sizes"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.parse::<usize>().unwrap(), v.as_u64().unwrap() as usize))
-            .collect();
-        (EinCode::new(ixs, iy), sizes)
-    }
-
-    #[test]
-    fn test_default_pipeline_quality_on_benchmark_graphs() {
-        // Spec §4: default (preprocess on) is within 0.5 bits of the bare loop on
-        // the benchmark graphs; exact equality where simplify is a no-op.
-        //
-        // Deviation from task-3-brief.md Step 1: the brief paired "reg3_50" with
-        // `no_op: true`, assuming 3-regular graphs are never simplifiable. That
-        // holds for a graph with an even total degree sum, but
-        // `benchmarks/graphs/reg3_50.json` (50 vertices, odd) carries one
-        // rank-1 "defect" tensor to balance parity; simplify's rank-non-increasing
-        // rule fuses it into a neighbour (50 -> 46 tensors), so tc_pre and tc_raw
-        // are close but not bit-identical (verified: diff ~0.045 bits, well inside
-        // the 0.5-bit tolerance). Swapped in "petersen" (10 vertices, uniformly
-        // rank-3, empirically confirmed n_reduced == n_original) as the true
-        // no-op case; reg3_50 would still pass under the tolerance branch.
-        for (name, no_op) in [("grid_4x4", false), ("petersen", true)] {
-            let (code, sizes) = load_benchmark_graph(name);
-            let cfg = TreeSA::fast();
-            let with_pre = optimize_treesa(&code, &sizes, &cfg).unwrap();
-            let without =
-                optimize_treesa(&code, &sizes, &cfg.clone().with_preprocess(false)).unwrap();
-            let tc_pre = crate::contraction_complexity(&with_pre, &sizes, &code.ixs).tc;
-            let tc_raw = crate::contraction_complexity(&without, &sizes, &code.ixs).tc;
-            if no_op {
-                assert!(
-                    (tc_pre - tc_raw).abs() < 1e-9,
-                    "{name}: {tc_pre} vs {tc_raw}"
-                );
-            } else {
-                assert!(tc_pre <= tc_raw + 0.5, "{name}: {tc_pre} > {tc_raw} + 0.5");
-            }
-        }
-    }
-
-    #[test]
-    fn test_preprocess_off_matches_core_loop() {
-        let code = EinCode::new(
-            vec![vec!['a', 'b'], vec!['b', 'c'], vec!['c', 'a']],
-            Vec::<char>::new(),
-        );
-        let sizes: HashMap<char, usize> = [('a', 4), ('b', 4), ('c', 4)].into();
-        let config = TreeSA::fast().with_preprocess(false);
-        let via_public = optimize_treesa(&code, &sizes, &config).unwrap();
-        let via_core = optimize_treesa_core(&code, &sizes, &config).unwrap();
-        assert_eq!(
-            format!("{via_public:?}"),
-            format!("{via_core:?}"),
-            "preprocess=false must be byte-identical to the bare trial loop"
-        );
-    }
-
-    /// Build a 2D periodic grid tensor network (each bond a distinct label),
-    /// mirroring `waist_surgery`'s own `grid` test helper.
-    fn grid_code(rows: usize, cols: usize) -> EinCode<usize> {
-        let mut next = 0usize;
-        let mut edge = |_a: (usize, usize), _b: (usize, usize)| {
-            let e = next;
-            next += 1;
-            e
-        };
-        // Assign an id per undirected grid edge.
-        let mut hbond = vec![vec![0usize; cols]; rows];
-        let mut vbond = vec![vec![0usize; cols]; rows];
-        for r in 0..rows {
-            for c in 0..cols {
-                hbond[r][c] = edge((r, c), (r, (c + 1) % cols));
-                vbond[r][c] = edge((r, c), ((r + 1) % rows, c));
-            }
-        }
-        let mut ixs = Vec::new();
-        for r in 0..rows {
-            for c in 0..cols {
-                let left = hbond[r][(c + cols - 1) % cols];
-                let right = hbond[r][c];
-                let up = vbond[(r + rows - 1) % rows][c];
-                let down = vbond[r][c];
-                ixs.push(vec![left, right, up, down]);
-            }
-        }
-        EinCode::new(ixs, vec![])
-    }
-
-    /// `surgery_iters > 0` is fully deterministic (internal RNG seeds are
-    /// fixed and no wall-clock deadline binds `optimize_treesa`'s rounds
-    /// loop): two runs of the same config produce byte-identical trees. It is
-    /// also never worse than the rounds-off baseline — the loop returns the
-    /// best tree it saw, and the baseline tree is the seed it starts from.
-    ///
-    /// "Never worse" is asserted on the config's own score function, which is
-    /// the quantity the loop ranks candidates by; `tc` alone carries no such
-    /// guarantee, since a lower-scoring tree may trade `tc` against `sc`.
-    #[test]
-    fn test_surgery_iters_rounds_deterministic_and_never_worse() {
-        // 4x4 periodic grid — a frozen-waist-style instance where surgery acts.
-        let code = grid_code(4, 4);
-        let sizes: HashMap<usize, usize> =
-            code.unique_labels().into_iter().map(|l| (l, 2)).collect();
-        let cfg = TreeSA::fast().with_surgery_iters(5);
-        let score_of = |t: &NestedEinsum<usize>| {
-            let cc = crate::contraction_complexity(t, &sizes, &code.ixs);
-            cfg.score.evaluate(cc.tc, cc.sc, cc.rwc)
-        };
-        let base = optimize_treesa(&code, &sizes, &cfg.clone().with_surgery_iters(0)).unwrap();
-
-        let refined_a = optimize_treesa(&code, &sizes, &cfg).unwrap();
-        let refined_b = optimize_treesa(&code, &sizes, &cfg).unwrap();
-        assert_eq!(
-            format!("{refined_a:?}"),
-            format!("{refined_b:?}"),
-            "surgery_iters > 0 must be deterministic across runs"
-        );
-
-        let (base_score, refined_score) = (score_of(&base), score_of(&refined_a));
-        assert!(
-            refined_score <= base_score + 1e-9,
-            "{refined_score} > {base_score}"
-        );
-        assert_eq!(refined_a.leaf_count(), code.num_tensors());
-    }
-
-    #[test]
-    fn test_surgery_off_is_reproducible() {
-        let code = EinCode::new(
-            vec![vec![0usize, 1], vec![1, 2], vec![2, 3], vec![3, 0]],
-            vec![],
-        );
-        let sizes: HashMap<usize, usize> = (0..4).map(|l| (l, 8)).collect();
-        let cfg = TreeSA::fast(); // surgery_iters == 0
-        let a = optimize_treesa(&code, &sizes, &cfg).unwrap();
-        let b = optimize_treesa(&code, &sizes, &cfg).unwrap();
-        assert_eq!(format!("{a:?}"), format!("{b:?}"));
-    }
-
-    #[test]
-    fn test_surgery_update_rule_is_deterministic_and_valid() {
-        let code = grid_code(4, 4);
-        let sizes: HashMap<usize, usize> =
-            code.unique_labels().into_iter().map(|l| (l, 2)).collect();
-        let cfg = TreeSA::fast()
-            .with_preprocess(false)
-            .with_surgery_probability(0.05);
-        let a = optimize_treesa(&code, &sizes, &cfg).unwrap();
-        let b = optimize_treesa(&code, &sizes, &cfg).unwrap();
-        assert_eq!(format!("{a:?}"), format!("{b:?}"));
-        assert_eq!(a.leaf_count(), code.num_tensors());
-    }
-
-    #[test]
-    fn test_zero_probability_is_byte_identical_to_default() {
-        let (code, sizes) = load_benchmark_graph("petersen");
-        let base = TreeSA::fast();
-        let explicit = base.clone().with_surgery_probability(0.0);
-        let a = optimize_treesa(&code, &sizes, &base).unwrap();
-        let b = optimize_treesa(&code, &sizes, &explicit).unwrap();
-        assert_eq!(
-            crate::json::to_json_string(&a).unwrap(),
-            crate::json::to_json_string(&b).unwrap()
-        );
-    }
-
-    #[test]
-    fn test_surgery_probability_validation() {
-        for probability in [-0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let result = std::panic::catch_unwind(|| {
-                TreeSA::default().with_surgery_probability(probability)
-            });
-            assert!(
-                result.is_err(),
-                "accepted invalid probability {probability}"
-            );
-        }
-        assert_eq!(
-            TreeSA::default()
-                .with_surgery_probability(0.0)
-                .surgery_probability,
-            0.0
-        );
-        assert_eq!(
-            TreeSA::default()
-                .with_surgery_probability(1.0)
-                .surgery_probability,
-            1.0
-        );
-
-        // Public fields allow bypassing the builder, so the optimizer must
-        // enforce the same invariant at its boundary.
-        let code = EinCode::new(vec![vec![0usize], vec![0]], vec![]);
-        let sizes: HashMap<usize, usize> = [(0, 2)].into();
-        let mut config = TreeSA::fast();
-        config.surgery_probability = -0.5;
-        assert!(std::panic::catch_unwind(|| optimize_treesa(&code, &sizes, &config)).is_err());
-    }
-
-    #[test]
-    fn test_surgery_energy_uses_treesa_log2_scale() {
-        let d = surgery_energy_difference(
-            (40.0, 10.0, 30.0),
-            (41.0, 10.0, 30.0),
-            20.0,
-            1.0,
-            f64::NEG_INFINITY,
-        );
-        assert_eq!(d, 1.0);
-        assert_eq!(
-            surgery_energy_difference(
-                (41.0, 10.0, 30.0),
-                (40.0, 10.0, 30.0),
-                20.0,
-                1.0,
-                f64::NEG_INFINITY,
-            ),
-            -1.0
-        );
-
-        let with_space = surgery_energy_difference(
-            (40.0, 21.0, 30.0),
-            (40.0, 23.0, 30.0),
-            20.0,
-            1.5,
-            f64::NEG_INFINITY,
-        );
-        assert_eq!(with_space, 3.0);
-
-        let log2_rw_weight = 0.25_f64.log2();
-        let expected = fast_log2sumexp2(41.0, log2_rw_weight + 32.0)
-            - fast_log2sumexp2(40.0, log2_rw_weight + 30.0);
-        let with_rw = surgery_energy_difference(
-            (40.0, 10.0, 30.0),
-            (41.0, 10.0, 32.0),
-            20.0,
-            0.0,
-            log2_rw_weight,
-        );
-        assert!((with_rw - expected).abs() < 1e-12);
-    }
-
-    #[test]
-    fn test_probability_one_replaces_local_sweep_even_when_no_move_exists() {
-        // With every label open, the root is the waist and contains every
-        // tensor, so WaistUpdate has no nontrivial bipartition to propose.
-        // At p=1 these failed proposal attempts still replace local sweeps;
-        // they must not silently fall back to local rewrites.
-        let tree = ExprTree::node(
-            ExprTree::node(
-                ExprTree::leaf(vec![0], 0),
-                ExprTree::leaf(vec![1], 1),
-                vec![0, 1],
-            ),
-            ExprTree::node(
-                ExprTree::leaf(vec![2], 2),
-                ExprTree::leaf(vec![3], 3),
-                vec![2, 3],
-            ),
-            vec![0, 1, 2, 3],
-        );
-        let before = format!("{tree:?}");
-        let surgery = WaistUpdate::new(
-            &[vec![0], vec![1], vec![2], vec![3]],
-            &[0, 1, 2, 3],
-            &[1.0; 4],
-        );
-        let mut rng = SmallRng::seed_from_u64(11);
-        let score = ScoreFunction::default().with_rw_weight(0.25);
-        let after = optimize_tree_sa_mixed(
-            tree,
-            &[1.0; 4],
-            &[0.1, 1.0],
-            10,
-            &score,
-            DecompositionType::Tree,
-            &mut rng,
-            4,
-            &surgery,
-            1.0,
-        );
-        assert_eq!(format!("{after:?}"), before);
-    }
-
-    #[test]
-    fn test_fine_tune_builds_a_coarse_to_fine_span_ladder() {
-        let mut tree = ExprTree::leaf(Vec::new(), 0);
-        for tensor in 1..61 {
-            tree = ExprTree::node(tree, ExprTree::leaf(Vec::new(), tensor), Vec::new());
-        }
-        let mut rng = SmallRng::seed_from_u64(17);
-        let score = |candidate: &ExprTree| candidate.leaf_count() as f64;
-
-        let (best, endpoint) = fine_tune_tree_sa(tree, &[], &[], 0, &score, &mut rng, 0);
-
-        assert_eq!(best.leaf_count(), 61);
-        assert_eq!(endpoint.leaf_count(), 61);
-    }
-
-    #[test]
-    fn test_probability_one_commits_a_successful_surgery_proposal() {
-        let code = grid_code(4, 4);
-        let sizes: HashMap<usize, usize> =
-            code.unique_labels().into_iter().map(|l| (l, 2)).collect();
-        let seed_config = TreeSA {
-            betas: vec![1.0],
-            ntrials: 1,
-            niters: 0,
-            initializer: Initializer::Random,
-            preprocess: false,
-            ..TreeSA::fast()
-        };
-        let seed = optimize_treesa(&code, &sizes, &seed_config).unwrap();
-        let ctx = prepare_warm_anneal(&code, &sizes, &seed).unwrap();
-        let surgery = WaistUpdate::new(&code.ixs, &code.iy, &ctx.log2_sizes);
-
-        // Find a deterministic RNG stream that yields a proposal after the
-        // mixture's Bernoulli draw. At beta=0 every finite-energy proposal is
-        // accepted, so the public mixed kernel must return that exact tree.
-        for seed in 0..1024u64 {
-            let mut expected_rng = SmallRng::seed_from_u64(seed);
-            let _mixture_draw = expected_rng.random::<f64>();
-            let Some(expected) = surgery.propose(&ctx.tree, &mut expected_rng) else {
-                continue;
-            };
-            let mut actual_rng = SmallRng::seed_from_u64(seed);
-            let actual = optimize_tree_sa_mixed(
-                ctx.tree.clone(),
-                &ctx.log2_sizes,
-                &[0.0],
-                1,
-                &ScoreFunction::default(),
-                DecompositionType::Tree,
-                &mut actual_rng,
-                ctx.nedge,
-                &surgery,
-                1.0,
-            );
-            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
-            return;
-        }
-        panic!("fixture produced no waist-surgery proposal");
-    }
-
-    /// With preprocessing enabled, `surgery_iters = k` must run `k`
-    /// interleaved anneal–surgery rounds on the reduced graph and splice back
-    /// only afterward. This is the paper pipeline; running rounds on the
-    /// already-restored graph changes both the waist and FM search space.
-    #[test]
-    fn test_surgery_iters_runs_interleaved_rounds() {
-        // The wrapper must equal simplify -> seed -> rounds -> splice composed
-        // explicitly through the public APIs.
-        let (code, sizes) = load_benchmark_graph("grid_4x4");
-        let base = TreeSA::fast();
-        let simplified = simplify(&code, &sizes);
-        let reduced_config = TreeSA {
-            preprocess: false,
-            surgery_iters: 0,
-            ..base.clone()
-        };
-        let seed = optimize_treesa(&simplified.code, &sizes, &reduced_config).unwrap();
-        let (reduced, _) = anneal_refine_rounds(
-            &seed,
-            &simplified.code,
-            &sizes,
-            &base,
-            2,
-            &RoundsOptions::default(),
-        );
-        let seed_spliced = splice(&seed, &simplified.subtrees);
-        let reduced_spliced = splice(&reduced, &simplified.subtrees);
-        let score_of = |tree: &NestedEinsum<usize>| {
-            let cc = crate::contraction_complexity(tree, &sizes, &code.ixs);
-            base.score.evaluate(cc.tc, cc.sc, cc.rwc)
-        };
-        let by_hand = if score_of(&reduced_spliced) < score_of(&seed_spliced) {
-            reduced_spliced
-        } else {
-            seed_spliced
-        };
-        let wrapped = optimize_treesa(
-            &code,
-            &sizes,
-            &TreeSA {
-                surgery_iters: 2,
-                ..base
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            crate::json::to_json_string(&wrapped).unwrap(),
-            crate::json::to_json_string(&by_hand).unwrap()
-        );
-    }
-
-    #[test]
-    fn test_preprocessed_rounds_never_worse_after_splice_for_custom_score() {
-        let (code, sizes) = load_benchmark_graph("grid_4x4");
-        let score = ScoreFunction::new(1.0, 4.0, 0.5, 6.0);
-        let base_config = TreeSA {
-            score,
-            ..TreeSA::fast()
-        };
-        let baseline = optimize_treesa(&code, &sizes, &base_config).unwrap();
-        let refined = optimize_treesa(
-            &code,
-            &sizes,
-            &TreeSA {
-                surgery_iters: 3,
-                ..base_config.clone()
-            },
-        )
-        .unwrap();
-        let score_of = |tree: &NestedEinsum<usize>| {
-            let cc = crate::contraction_complexity(tree, &sizes, &code.ixs);
-            base_config.score.evaluate(cc.tc, cc.sc, cc.rwc)
-        };
-        assert!(score_of(&refined) <= score_of(&baseline));
-    }
-
-    /// The rounds loop is not path-preserving, so `optimize_treesa` must skip
-    /// it entirely for `DecompositionType::Path` configs: the result is
-    /// byte-identical to the same config with surgery off, and still a path.
-    ///
-    /// The fixture must be a network the rounds loop would actually change.
-    /// The task brief specified `chain_10`, but that makes the test vacuous:
-    /// an annealed chain is already optimal, so the loop's best-seen tree is
-    /// the seed and the assertion holds even with the guard deleted (verified
-    /// by mutation). `grid_4x4` has a waist for surgery to act on — deleting
-    /// the `!= Path` guard makes this test fail.
-    #[test]
-    fn test_path_decomposition_skips_surgery() {
-        let (code, sizes) = load_benchmark_graph("grid_4x4");
-        let cfg = TreeSA::path()
-            .with_surgery_iters(2)
-            .with_surgery_probability(0.05);
-        let with_surgery = optimize_treesa(&code, &sizes, &cfg).unwrap();
-        let without = optimize_treesa(&code, &sizes, &TreeSA::path()).unwrap();
-        assert_eq!(
-            crate::json::to_json_string(&with_surgery).unwrap(),
-            crate::json::to_json_string(&without).unwrap()
-        );
-        assert!(with_surgery.is_path_decomposition());
-    }
-
-    #[test]
-    fn test_fine_tune_schedule_skips_hot_restart_and_is_bounded() {
-        let dense: Vec<f64> = (0..300).map(|i| 0.01 + 0.05 * i as f64).collect();
-        let fine = fine_tune_beta_schedule(&dense);
-        assert_eq!(fine.len(), 15);
-        assert!(fine.first().is_some_and(|beta| *beta >= 1.0));
-        assert_eq!(fine.last(), dense.last());
-        assert!(fine.windows(2).all(|pair| pair[0] < pair[1]));
-
-        let custom_hot = vec![0.0, 0.1, 0.9];
-        assert_eq!(fine_tune_beta_schedule(&custom_hot), custom_hot);
-        assert!(fine_tune_beta_schedule(&[]).is_empty());
-    }
-
-    #[test]
-    fn test_rounds_options_default_fields() {
-        assert!(RoundsOptions::default().surgery);
-        assert_eq!(RoundsOptions::default().scope, SurgeryScope::default());
-        assert_eq!(RoundsOptions::default().schedule, RoundsSchedule::Cold);
-    }
-
-    #[test]
-    fn test_seeded_optimizer_preserves_historical_seed_42_bytes() {
-        let (code, sizes) = load_benchmark_graph("petersen");
-        let config = TreeSA::fast();
-        let historical = optimize_treesa(&code, &sizes, &config).unwrap();
-        let seeded = optimize_treesa_seeded(&code, &sizes, &config, 42).unwrap();
-        assert_eq!(
-            crate::json::to_json_string(&seeded).unwrap(),
-            crate::json::to_json_string(&historical).unwrap()
-        );
-    }
-
-    #[test]
-    fn test_rounds_report_counts_fine_tune_sweeps() {
-        let (code, sizes) = load_benchmark_graph("petersen");
-        let config = TreeSA::fast();
-        let seed = optimize_treesa(&code, &sizes, &config).unwrap();
-        let (_, report) = anneal_refine_rounds(
-            &seed,
-            &code,
-            &sizes,
-            &config,
-            2,
-            &RoundsOptions {
-                surgery: false,
-                ..RoundsOptions::default()
-            },
-        );
-        assert_eq!(report.fine_tune_sweeps_total, 40);
-    }
-
-    #[test]
-    fn test_cold_only_round_matches_fine_tuning_path_alone() {
-        let (code, sizes) = load_benchmark_graph("petersen");
-        let config = TreeSA::fast();
-        let seed = optimize_treesa(&code, &sizes, &config).unwrap();
-        let score_of = |tree: &NestedEinsum<usize>| {
-            let cc = crate::contraction_complexity(tree, &sizes, &code.ixs);
-            config.score.evaluate(cc.tc, cc.sc, cc.rwc)
-        };
-
-        let ctx = prepare_warm_anneal(&code, &sizes, &seed).unwrap();
-        let emitted_score = |candidate: &ExprTree| {
-            let nested = warm_exprtree_to_nested(candidate, &code, &ctx.labels);
-            score_of(&nested)
-        };
-        let mut rng = rand::rngs::SmallRng::seed_from_u64(0xA55E);
-        let (fine_tuned, endpoint) = fine_tune_tree_sa(
-            ctx.tree.clone(),
-            &ctx.log2_sizes,
-            &fine_tune_beta_schedule(&config.betas),
-            config.niters.min(30),
-            &emitted_score,
-            &mut rng,
-            ctx.nedge,
-        );
-        let candidate = warm_exprtree_to_nested(&fine_tuned, &code, &ctx.labels);
-        let endpoint = warm_exprtree_to_nested(&endpoint, &code, &ctx.labels);
-        let expected = if score_of(&candidate) < score_of(&seed) {
-            candidate
-        } else {
-            seed.clone()
-        };
-
-        let opts = RoundsOptions {
-            surgery: false,
-            ..RoundsOptions::default()
-        };
-        let (actual, report) = anneal_refine_rounds(&seed, &code, &sizes, &config, 1, &opts);
-
-        assert_eq!(
-            crate::json::to_json_string(&actual).unwrap(),
-            crate::json::to_json_string(&expected).unwrap()
-        );
-        assert_eq!(report.round_scores, vec![score_of(&endpoint)]);
-        assert_eq!(report.surgery_calls_total, 0);
-        assert_eq!(report.round_trace.len(), 1);
-        assert!(!report.round_trace[0].surgery_accepted);
-        assert!(report.round_trace[0].waist.is_none());
-    }
-
-    #[test]
-    fn test_rounds_report_shape_and_determinism() {
-        let (code, sizes) = load_benchmark_graph("petersen");
-        let config = TreeSA::fast();
-        let seed = optimize_treesa(
-            &code,
-            &sizes,
-            &TreeSA {
-                surgery_iters: 0,
-                ..config.clone()
-            },
-        )
-        .unwrap();
-        let (t1, r1) =
-            anneal_refine_rounds(&seed, &code, &sizes, &config, 3, &RoundsOptions::default());
-        let (t2, r2) =
-            anneal_refine_rounds(&seed, &code, &sizes, &config, 3, &RoundsOptions::default());
-        assert_eq!(r1.rounds_run, 3);
-        assert_eq!(r1.round_scores.len(), 3);
-        assert_eq!(r1.round_trace.len(), 3);
-        assert!(r1.best_round == u64::MAX || r1.best_round < 3);
-        // Determinism: identical trees and traces
-        assert_eq!(
-            crate::json::to_json_string(&t1).unwrap(),
-            crate::json::to_json_string(&t2).unwrap()
-        );
-        assert_eq!(r1.round_scores, r2.round_scores);
-        assert_eq!(r1.round_trace, r2.round_trace);
-        assert_eq!(r1.surgery_calls_total, r2.surgery_calls_total);
-        assert!(r1.round_trace.iter().all(|trace| trace.waist.is_some()));
-        for pair in r1.round_trace.windows(2) {
-            assert_eq!(pair[1].tc_before, pair[0].tc_retained);
-            assert!(pair[1].score_retained <= pair[1].score_before);
-        }
-    }
-
-    #[test]
-    fn test_rounds_never_worse_and_monotone() {
-        let (code, sizes) = load_benchmark_graph("grid_6x6");
-        let config = TreeSA::fast();
-        let seed = optimize_treesa(
-            &code,
-            &sizes,
-            &TreeSA {
-                surgery_iters: 0,
-                ..config.clone()
-            },
-        )
-        .unwrap();
-        let score_of = |t: &NestedEinsum<usize>| {
-            let cc = crate::contraction_complexity(t, &sizes, &code.ixs);
-            config.score.evaluate(cc.tc, cc.sc, cc.rwc)
-        };
-        let s0 = score_of(&seed);
-        let (t1, _) =
-            anneal_refine_rounds(&seed, &code, &sizes, &config, 1, &RoundsOptions::default());
-        let (t3, _) =
-            anneal_refine_rounds(&seed, &code, &sizes, &config, 3, &RoundsOptions::default());
-        assert!(score_of(&t1) <= s0);
-        assert!(score_of(&t3) <= score_of(&t1));
-    }
-
-    /// A round's *pre-fine-tuning* surgery tree can be the run's final winner,
-    /// not just a waypoint the following fine tuner improves on. The loop must
-    /// therefore rank the surgery tree against the incumbent best in its own
-    /// right.
-    ///
-    /// The instance is rigged so that only the surgery tree can win: the seed
-    /// is a deliberately bad unannealed random tree, and the round's fine tuner
-    /// runs at β = 0, where the Metropolis rule accepts every move — a pure
-    /// random walk that leaves the surgery tree worse than it found it. So the
-    /// improvement over the seed can only have come from the surgery step, and
-    /// the returned tree is byte-identical to one `refine_capped` iteration on
-    /// the seed. Everything is seeded, so this is deterministic.
-    #[test]
-    fn test_rounds_surgery_tree_can_win_the_round() {
-        let (code, sizes) = load_benchmark_graph("grid_4x4");
-        // Deliberately bad seed: a random tree with the annealing loop disabled.
-        let seed_cfg = TreeSA {
-            betas: vec![1.0],
-            ntrials: 1,
-            niters: 0,
-            initializer: Initializer::Random,
-            preprocess: false,
-            ..TreeSA::fast()
-        };
-        let seed = optimize_treesa(&code, &sizes, &seed_cfg).unwrap();
-        // β = 0: every proposed move is accepted, so fine tuning walks away
-        // from whatever the surgery step handed it.
-        let config = TreeSA {
-            betas: vec![0.0],
-            ..TreeSA::fast()
-        };
-        let score_of = |t: &NestedEinsum<usize>| {
-            let cc = crate::contraction_complexity(t, &sizes, &code.ixs);
-            config.score.evaluate(cc.tc, cc.sc, cc.rwc)
-        };
-
-        let (best, report) =
-            anneal_refine_rounds(&seed, &code, &sizes, &config, 1, &RoundsOptions::default());
-        let (surgical, _) = refine_capped(&seed, &code, &sizes, std::time::Duration::MAX, 1);
-
-        assert_eq!(report.best_round, 0, "the single round must have won");
-        assert!(
-            score_of(&best) < score_of(&seed),
-            "surgery must strictly improve the seed for this fixture to bite: \
-             {} vs {}",
-            score_of(&best),
-            score_of(&seed)
-        );
-        assert!(
-            report.round_scores[0] > score_of(&best),
-            "the β = 0 fine tuner must end worse than the surgery tree, leaving it \
-             the only candidate that can win: {} vs {}",
-            report.round_scores[0],
-            score_of(&best)
-        );
-        assert_eq!(
-            crate::json::to_json_string(&best).unwrap(),
-            crate::json::to_json_string(&surgical).unwrap(),
-            "the returned tree must be the round's surgery tree itself"
-        );
-    }
-
-    #[test]
-    fn test_rounds_bare_leaf_seed() {
-        let code: EinCode<usize> = EinCode::new(vec![vec![0, 1]], vec![0, 1]);
-        let sizes: HashMap<usize, usize> = [(0, 2), (1, 2)].into();
-        let seed = NestedEinsum::leaf(0);
-        let (t, r) = anneal_refine_rounds(
-            &seed,
-            &code,
-            &sizes,
-            &TreeSA::fast(),
-            2,
-            &RoundsOptions::default(),
-        );
-        assert_eq!(r.rounds_run, 0);
-        assert!(r.round_scores.is_empty());
-        assert!(r.round_trace.is_empty());
-        assert_eq!(t.leaf_count(), 1);
-    }
-
-    /// Regression: manually setting `decomposition_type: Path` while leaving
-    /// `preprocess: true` (the default) must not silently void the
-    /// path-decomposition guarantee — `optimize_treesa` auto-skips
-    /// preprocessing in this case, same as the `TreeSA::path()` preset.
-    #[test]
-    fn test_path_decomposition_holds_with_preprocess_true() {
-        let code = EinCode::new(
-            vec![
-                vec!['a', 'b'],
-                vec!['b', 'c'],
-                vec!['c', 'd'],
-                vec!['d', 'e'],
-            ],
-            vec!['a', 'e'],
-        );
-        let sizes: HashMap<char, usize> = [('a', 2), ('b', 2), ('c', 2), ('d', 2), ('e', 2)].into();
-        let mut config = TreeSA::fast();
-        config.initializer = Initializer::Random;
-        config.decomposition_type = DecompositionType::Path;
-        config.preprocess = true; // manually left on, unlike TreeSA::path()
-        let tree = optimize_treesa(&code, &sizes, &config).unwrap();
-        assert!(tree.is_path_decomposition());
-        assert_eq!(tree.leaf_count(), 4);
-    }
-
     #[test]
     fn test_random_initializer_produces_valid_tree() {
         let code = EinCode::new(
@@ -4259,236 +2239,108 @@ mod tests {
         assert!(cc.rwc.is_finite());
     }
 
+    /// The default optimizer must search the raw network. Structural
+    /// simplification is an explicit opt-in: it commits to contraction orders
+    /// before annealing runs, which can be orders of magnitude worse.
+    ///
+    /// For `A_ab B_bc C_cd` with `a = b = c = 1024, d = 2`, simplification
+    /// collapses `(AB)C` (tc = 30) while `A(BC)` costs tc = 22.
     #[test]
-    fn test_rounds_non_default_surgery_options_are_exercised() {
-        let (code, sizes) = load_benchmark_graph("petersen");
-        let config = TreeSA::fast();
-        let seed = optimize_treesa(&code, &sizes, &config).unwrap();
-        let seed_score = {
-            let cc = crate::contraction_complexity(&seed, &sizes, &code.ixs);
-            config.score.evaluate(cc.tc, cc.sc, cc.rwc)
-        };
-        let opts = RoundsOptions {
-            surgery: true,
-            scope: SurgeryScope::Local,
-            schedule: RoundsSchedule::Cold,
-        };
+    fn test_default_optimizer_does_not_force_preprocessing_order() {
+        let code = EinCode::new(
+            vec![vec!['a', 'b'], vec!['b', 'c'], vec!['c', 'd']],
+            vec!['a', 'd'],
+        );
+        let sizes: HashMap<char, usize> = [('a', 1024), ('b', 1024), ('c', 1024), ('d', 2)].into();
 
-        let (tree, report) = anneal_refine_rounds(&seed, &code, &sizes, &config, 1, &opts);
+        let tree = optimize_treesa(&code, &sizes, &TreeSA::default()).unwrap();
         let cc = crate::contraction_complexity(&tree, &sizes, &code.ixs);
-
-        assert_eq!(report.rounds_run, 1);
-        assert_eq!(tree.leaf_count(), code.num_tensors());
-        assert!(config.score.evaluate(cc.tc, cc.sc, cc.rwc) <= seed_score);
-    }
-
-    #[test]
-    fn test_rounds_schedule_default_is_explicit_cold_identity() {
-        let (code, sizes) = load_benchmark_graph("petersen");
-        let config = TreeSA {
-            ntrials: 1,
-            niters: 4,
-            ..TreeSA::fast()
-        };
-        let seed = optimize_treesa(&code, &sizes, &config).unwrap();
-        assert_eq!(RoundsOptions::default().schedule, RoundsSchedule::Cold);
-        let explicit = RoundsOptions {
-            schedule: RoundsSchedule::Cold,
-            ..RoundsOptions::default()
-        };
-
-        let (default_tree, default_report) =
-            anneal_refine_rounds(&seed, &code, &sizes, &config, 1, &RoundsOptions::default());
-        let (explicit_tree, explicit_report) =
-            anneal_refine_rounds(&seed, &code, &sizes, &config, 1, &explicit);
-
-        assert_eq!(
-            crate::json::to_json_string(&explicit_tree).unwrap(),
-            crate::json::to_json_string(&default_tree).unwrap()
+        assert!(
+            cc.tc <= 22.0 + 1e-9,
+            "default TreeSA must not commit to the preprocessing order, got tc={}",
+            cc.tc
         );
-        assert_eq!(explicit_report, default_report);
+
+        // The explicit utility still performs the documented simplification.
+        let simplified = crate::preprocess::simplify(&code, &sizes);
+        assert_eq!(simplified.code.num_tensors(), 1);
     }
 
+    /// `Label` deliberately does not require `Ord`; a downstream label type
+    /// without an ordering must still work with every optimizer.
     #[test]
-    fn test_heated_round_band_contains_near_waist_and_root_paths() {
-        let waist = ExprTree::node(
-            ExprTree::leaf(vec![0], 0),
-            ExprTree::leaf(vec![0], 1),
-            vec![],
+    fn test_optimizer_accepts_label_without_ord() {
+        #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+        struct OpaqueLabel(u32);
+        impl crate::Label for OpaqueLabel {}
+
+        let code = EinCode::new(
+            vec![
+                vec![OpaqueLabel(0), OpaqueLabel(1)],
+                vec![OpaqueLabel(1), OpaqueLabel(2)],
+                vec![OpaqueLabel(2), OpaqueLabel(3)],
+            ],
+            vec![OpaqueLabel(0), OpaqueLabel(3)],
         );
-        let cold = ExprTree::node(
-            ExprTree::leaf(vec![1], 2),
-            ExprTree::leaf(vec![1], 3),
-            vec![],
+        let sizes: HashMap<OpaqueLabel, usize> = [
+            (OpaqueLabel(0), 2),
+            (OpaqueLabel(1), 4),
+            (OpaqueLabel(2), 4),
+            (OpaqueLabel(3), 2),
+        ]
+        .into();
+        let tree = optimize_treesa(&code, &sizes, &TreeSA::fast()).unwrap();
+        assert_eq!(tree.leaf_count(), 3);
+    }
+
+    /// A rewrite performed through the warm-start API must round-trip: leaves
+    /// stay a permutation of the inputs, the output order is preserved, and
+    /// the emitted tree is a valid contraction order for the code.
+    #[test]
+    fn test_warm_anneal_rewrite_roundtrip() {
+        use crate::expr_tree::{apply_rule_mut, DecompositionType, Rule, ScratchSpace};
+        use rand::SeedableRng;
+
+        let code = EinCode::new(
+            vec![
+                vec!['a', 'b'],
+                vec!['b', 'c'],
+                vec!['c', 'd'],
+                vec!['d', 'e'],
+            ],
+            vec!['a', 'e'],
         );
-        let tree = ExprTree::node(waist, cold, vec![]);
-
-        let band = heated_round_band(&tree, &[5.0, 1.0], 1.0);
-        let (left, right) = band.children();
-
-        assert!(band.in_band());
-        assert!(left.in_band());
-        assert!(!right.in_band());
-        assert!(!left.children().0.in_band());
-        assert!(!left.children().1.in_band());
-    }
-
-    #[test]
-    fn test_heated_band_children_of_a_leaf_read_as_outside_the_band() {
-        let band = heated_round_band(&ExprTree::leaf(vec![0], 0), &[1.0], 1.0);
-        let (left, right) = band.children();
-
-        assert!(!band.in_band());
-        assert!(!left.in_band());
-        assert!(!right.in_band());
-    }
-
-    #[test]
-    fn test_span_ladder_halves_to_the_finest_span() {
-        assert_eq!(span_ladder(10), vec![2]);
-        assert_eq!(span_ladder(60), vec![2]);
-        assert_eq!(span_ladder(64), vec![3, 2]);
-        assert_eq!(span_ladder(250), vec![9, 4, 2]);
-    }
-
-    /// A single-level span ladder (`n <= 60`) still reaches the continuous
-    /// front: switching earlier must change the annealed tree, which it cannot
-    /// do while every level falls back to band reheating.
-    #[test]
-    fn test_composite_front_phase_runs_on_a_single_level_span_ladder() {
-        let (code, sizes) = load_benchmark_graph("petersen");
+        let sizes: HashMap<char, usize> =
+            [('a', 8), ('b', 32), ('c', 32), ('d', 32), ('e', 8)].into();
         let seed = crate::optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
-        let config = TreeSA::fast();
-        let ctx = prepare_warm_anneal(&code, &sizes, &seed).unwrap();
-        let emitted_score = |candidate: &ExprTree| {
-            let nested = warm_exprtree_to_nested(candidate, &code, &ctx.labels);
-            let cc = crate::contraction_complexity(&nested, &sizes, &code.ixs);
-            config.score.evaluate(cc.tc, cc.sc, cc.rwc)
-        };
-        let betas = fine_tune_beta_schedule(&config.betas);
+        let mut ctx = prepare_warm_anneal(&code, &sizes, &seed).unwrap();
 
-        assert_eq!(span_ladder(ctx.tree.leaf_count()), vec![2]);
+        // Perform a real rewrite through the public utilities.
+        let mut scratch = ScratchSpace::new(ctx.nedge);
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(7);
+        let mut rewrote = false;
+        for _ in 0..64 {
+            let rules = Rule::applicable_rules(&ctx.tree, DecompositionType::Tree);
+            if rules.is_empty() {
+                break;
+            }
+            use rand::Rng;
+            let rule = rules[rng.random_range(0..rules.len())];
+            if let Some(diff) = scratch.rule_diff(&ctx.tree, rule, &ctx.log2_sizes, false) {
+                apply_rule_mut(&mut ctx.tree, rule, diff.new_labels);
+                rewrote = true;
+                break;
+            }
+        }
+        assert!(rewrote, "expected at least one applicable rewrite");
 
-        let run = |switch_fraction: f64| {
-            let mut rng = rand::rngs::SmallRng::seed_from_u64(0xA55E);
-            let (_, endpoint, sweeps) = fine_tune_tree_sa_composite_counted(
-                ctx.tree.clone(),
-                &ctx.log2_sizes,
-                &betas,
-                200,
-                switch_fraction,
-                &emitted_score,
-                &mut rng,
-                ctx.nedge,
-            );
-            let nested = warm_exprtree_to_nested(&endpoint, &code, &ctx.labels);
-            (crate::json::to_json_string(&nested).unwrap(), sweeps)
-        };
-
-        let (early, early_sweeps) = run(0.0);
-        let (late, late_sweeps) = run(0.40);
-
-        assert_eq!(early_sweeps, 200);
-        assert_eq!(late_sweeps, 200);
-        assert_ne!(early, late);
-    }
-
-    #[test]
-    fn test_front_beta_transition_is_monotone_by_span() {
-        let schedule = FrontSchedule {
-            front_log2: 2.0,
-            width_log2: 1.0,
-            beta_warm: 0.5,
-            beta_cold: 8.0,
-        };
-        assert!(front_beta(1.5, schedule).is_infinite());
-        let transition =
-            [2.0, 2.25, 2.5, 2.75, 3.0].map(|node_log2| front_beta(node_log2, schedule));
-        assert_eq!(transition[0], 0.5);
-        assert_eq!(transition[4], 8.0);
-        assert!(transition.windows(2).all(|pair| pair[0] <= pair[1]));
-        assert_eq!(front_beta(4.0, schedule), 8.0);
-    }
-
-    #[test]
-    fn test_composite_switch_clamps_fraction_and_epoch_floor() {
-        assert_eq!(composite_switch_sweeps(560, 32, 0.25), 140);
-        assert_eq!(composite_switch_sweeps(560, 32, -1.0), 64);
-        assert_eq!(composite_switch_sweeps(560, 32, f64::NEG_INFINITY), 64);
-        assert_eq!(composite_switch_sweeps(560, 32, f64::NAN), 64);
-        assert_eq!(composite_switch_sweeps(560, 32, 1.0), 224);
-        assert_eq!(composite_switch_sweeps(560, 32, f64::INFINITY), 224);
-        assert_eq!(composite_switch_sweeps(80, 32, 0.25), 32);
-        assert_eq!(composite_switch_sweeps(0, 32, 0.25), 0);
-        assert_eq!(default_round_band_bits(255), MIN_BAND_BITS);
-        assert_eq!(default_round_band_bits(256), 1.0);
-        assert_eq!(default_round_band_bits(2_048), 4.0);
-        assert_eq!(default_round_band_bits(1024), 3.0);
-    }
-
-    #[test]
-    fn test_composite_round_with_empty_beta_schedule_is_an_identity() {
-        let (code, sizes) = load_benchmark_graph("petersen");
-        let seed = crate::optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
-        let config = TreeSA {
-            betas: vec![],
-            ntrials: 1,
-            ..TreeSA::fast()
-        };
-        let opts = RoundsOptions {
-            surgery: false,
-            schedule: RoundsSchedule::BandReheatThenFront {
-                switch_fraction: 0.25,
-            },
-            ..RoundsOptions::default()
-        };
-
-        let (tree, report) = anneal_refine_rounds(&seed, &code, &sizes, &config, 1, &opts);
-
-        assert_eq!(
-            crate::json::to_json_string(&tree).unwrap(),
-            crate::json::to_json_string(&seed).unwrap()
-        );
-        assert_eq!(report.fine_tune_sweeps_total, 0);
-    }
-
-    #[test]
-    fn test_composite_round_on_small_grid_is_valid_and_never_worse() {
-        let code = grid_code(8, 8);
-        let sizes: HashMap<usize, usize> = code
-            .unique_labels()
-            .into_iter()
-            .map(|label| (label, 2))
-            .collect();
-        let seed = crate::optimize_code(&code, &sizes, &GreedyMethod::default()).unwrap();
-        let config = TreeSA {
-            betas: vec![2.5, 14.0],
-            ntrials: 1,
-            niters: 8,
-            preprocess: false,
-            ..TreeSA::fast()
-        };
-        let opts = RoundsOptions {
-            surgery: false,
-            schedule: RoundsSchedule::BandReheatThenFront {
-                switch_fraction: 0.25,
-            },
-            ..RoundsOptions::default()
-        };
-        let seed_score = {
-            let cc = crate::contraction_complexity(&seed, &sizes, &code.ixs);
-            config.score.evaluate(cc.tc, cc.sc, cc.rwc)
-        };
-
-        let (tree, report) = anneal_refine_rounds(&seed, &code, &sizes, &config, 1, &opts);
-        let cc = crate::contraction_complexity(&tree, &sizes, &code.ixs);
-        let mut leaves = tree.leaf_indices();
+        let back = warm_exprtree_to_nested(&ctx.tree, &code, &ctx.labels);
+        assert_eq!(back.leaf_count(), code.num_tensors());
+        let mut leaves = back.leaf_indices();
         leaves.sort_unstable();
+        assert_eq!(leaves, vec![0, 1, 2, 3]);
 
-        assert_eq!(leaves, (0..code.num_tensors()).collect::<Vec<_>>());
-        assert_eq!(tree.output_labels(&code.ixs), code.iy);
-        assert!(config.score.evaluate(cc.tc, cc.sc, cc.rwc) <= seed_score);
-        assert_eq!(report.rounds_run, 1);
-        assert_eq!(report.fine_tune_sweeps_total, 16);
+        let cc = crate::contraction_complexity(&back, &sizes, &code.ixs);
+        assert!(cc.tc.is_finite() && cc.sc.is_finite());
     }
 }

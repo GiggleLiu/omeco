@@ -6,11 +6,20 @@ omeco adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
-**Breaking:** `treesa::anneal_surgery_rounds` is removed; use
-`anneal_refine_rounds(seed, code, sizes, config, rounds, &RoundsOptions::default())`
-for identical behavior. `TreeSASlicer` also gained a public `forbidden_slices`
-field, so struct literals without `..Default::default()` must include it.
+### Added
 
+- `Treewidth` optimizer: weighted min-degree elimination-order heuristic
+  (`optimize_treewidth`, `EliminationAlgorithm`) for scalable contraction
+  ordering.
+- Structural simplification utilities: `preprocess::simplify`, `splice`,
+  `simplify_then_optimize`, `Simplified`, `SimplifyReport` (Python:
+  `simplify_then_optimize`, `SimplifyReport`). They are explicit opt-in
+  helpers — no optimizer runs them by default. `simplify` requires labels to
+  be `Ord` because merged pairs are processed in sorted order.
+- Warm-start API: `treesa::prepare_warm_anneal`, `warm_exprtree_to_nested`, and
+  `WarmAnnealCtx` convert a seed tree to a mutable `ExprTree` and back, so
+  callers can drive their own annealing loop over the public `expr_tree`
+  rewrite utilities.
 - Added `TreeSASlicer::forbidden_slices` / `with_forbidden_slices`,
   `Slicer::with_forbidden` / `Slicer::is_forbidden`, and
   `slicer::label_index_map`: labels (same 0-based internal index convention as
@@ -26,79 +35,24 @@ field, so struct literals without `..Default::default()` must include it.
   and the non-fixed sliced labels in the returned `SlicedEinsum` are in ascending
   internal index order after the fixed slices. For tie-free inputs the chosen
   slices are unchanged; only their order in `slicing` may differ (#45, request 2).
-- Added `treesa::RoundsOptions` and `anneal_refine_rounds`, including an
-  exactly work-matched cold-only control (`surgery: false`) and an incumbent
-  ratchet that makes the loop monotone in its round count.
-- Added opt-in `treesa::RoundsSchedule` (`RoundsOptions::schedule`). The
-  default `Cold` variant is the historical span-gated fine-tuning pass;
-  `BandReheatThenFront { switch_fraction }` reheats the waist cost band and then
-  descends a continuous log-span freeze-out front, with the switch clamped
-  between two band epochs and a fixed fraction of the planned sweeps.
-- Waist-surgery side rebuilds now initialize from the restricted incumbent
-  topology (`warm-restricted`), which the surgery ablation campaign showed
-  strictly better than the historical greedy seed; `SurgeryScope::Local` is
-  opt-in and rebuilds only a bounded ancestor around a deep waist. Defaults
-  are warm-restricted + `Root`.
-- `RoundsReport::fine_tune_sweeps_total` exposes deterministic fine-tuning work,
-  and `optimize_treesa_seeded` supports matched optimizer repetitions. The
-  resumable `surgery_ablation` example reports quality against both node visits
-  and wall time with a Markdown summarizer; campaign artifacts are gitignored.
-- Moved the companion paper's benchmark manifests, canonical instances,
-  provenance gate, semantic verifiers, runners, generated artifacts, and CI
-  checks to the `contraction-order-frontiers` repository. OMECO retains its
-  reusable waist-surgery, `RoundTrace`, and opt-in waist-trace APIs and tests.
 
-## 0.2.7 — 2026-07-29
+### Changed
 
-**Default behavior change:** `TreeSA` now runs the structural
-simplification front-end by default (`preprocess: true`) — output trees
-may differ from 0.2.6 (same contraction result, typically equal or better
-cost). Restore the old behavior with `preprocess: false`.
-
-- New `TreeSA.surgery_iters` (default `0`/off): number of interleaved
-  anneal–surgery rounds (Algorithm 1 of the companion paper) run on the
-  reduced-network tree. Each round is one waist-surgery iteration followed by
-  a cold span-gated fine-tuning pass with an incumbent ratchet. After
-  splice-back, the candidate is guarded against the rounds-off baseline; the
-  standalone reduced-network loop is monotone in its round count. Fully
-  deterministic — rounds are counted, never timed — and auto-skipped for
-  `DecompositionType::Path` configs, which the loop cannot preserve. `TreeSA`
-  has no wall-clock knob; the low-level `waist_surgery::refine`/
-  `refine_capped` APIs are unchanged and keep their `Duration` budget for
-  power users.
-- New `TreeSA.surgery_probability` (default `0.0`/off): mixes waist surgery
-  directly into TreeSA. At each sweep, the configured probability replaces
-  the local sweep with one waist-guided leaf prune-and-regraft move, accepted
-  at the current inverse temperature. The rule never restarts cooling, invokes
-  a timer, or launches a nested anneal; Rust and Python expose the same setting.
-- New `treesa::anneal_surgery_rounds` + `RoundsReport`: the same interleaved
-  loop as a standalone function, with separate per-round surgery candidate,
-  raw fine-tuning endpoint, and retained-incumbent traces.
-- Python: `TreeSA(preprocess=..., surgery_iters=..., surgery_probability=...)`,
-  `simplify_then_optimize`, `waist_refine`, `SimplifyReport`, `WaistReport`.
-- Fixed Python `TreeSA()` to delegate its default β schedule to Rust
+- TreeSA ranks trials by the complexity of the emitted tree instead of the
+  internal expression-tree score, fixing cases where a worse trial won.
+- Greedy builds the nested einsum in one bottom-up pass, and its pair
+  selection no longer scales quadratically on large networks.
+- Python `TreeSA()` now delegates its default β schedule to Rust
   `TreeSA::default()` (`0..300`); the previous duplicate used `1..=300` and
-  could shift benchmark quality by several bits.
-- Committed paper-benchmark artifact under `benchmarks/paper/` (manifest,
-  instances, deterministic runner, checker), plus a CI job that re-derives the
-  small `ci` set on every PR and fails on a single changed field. A dedicated
-  `figure2b` set checks the paper mechanism and renders a static SVG.
-- New opt-in waist-call trace: `RoundTrace.waist`
-  (`waist_surgery::WaistCallTrace`) records each round's exactly rescored
-  incumbent and best FM waist cuts. Off in ordinary runs and behavior-neutral —
-  no change to the proposal rule, RNG, acceptance, or `WaistReport`. A
-  `waist_trace` benchmark set (five deterministic relabelings each of
-  `surfacecode_d21` and `ksg`, 128 rounds each) regenerates the paper's dense
-  mechanism evidence via `make paper-waist-trace`.
-- `RoundTrace` gains `score_before`/`score_retained`: the configured
-  multi-objective TreeSA score of the retained incumbent, which is the
-  quantity the rounds ratchet actually guarantees is monotone (`tc_retained`
-  can rise when another weighted term improves). Paper-benchmark artifacts
-  emit the fields when the manifest sets `trace_scores: true` (implied by
-  `trace_cuts`), and the `figure2b`/`waist_trace` verifiers now check the
-  configured-score ratchet instead of raw `tc`.
-- `Label` now requires `Ord` (all built-in label types already qualify).
+  could shift results by several bits.
 - The Julia behavioral-alignment rule is retired; JSON interop is unchanged.
+
+### Fixed
+
+- Worker-thread stack overflow on deep contraction trees (issue #29): TreeSA
+  trial pools now size worker stacks from the network size.
+- Python extension builds default to an optimized profile, so an unoptimized
+  build no longer reads as a library performance problem.
 
 ## 0.2.5 — 2026-06-30
 

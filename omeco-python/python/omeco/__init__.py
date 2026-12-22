@@ -15,8 +15,7 @@ Classes:
         ExhaustiveSearch(verbose=False)
 
     TreeSA: Simulated annealing optimizer.
-        TreeSA(ntrials=10, niters=50, betas=None, score=None,
-               preprocess=True, surgery_iters=0, surgery_probability=0.0)
+        TreeSA(ntrials=10, niters=50, betas=None, score=None)
         TreeSA.fast(score=None)
 
     Treewidth: Scalable treewidth-heuristic elimination-order optimizer.
@@ -74,7 +73,6 @@ from omeco._core import (
     Treewidth,
     TreeSASlicer,
     SimplifyReport,
-    WaistReport,
     # Functions
     optimize_code,
     optimize_exhaustive,
@@ -84,7 +82,6 @@ from omeco._core import (
     slice_code,
     uniform_size_dict,
     simplify_then_optimize,
-    waist_refine,
 )
 
 __version__ = "0.2.7"
@@ -99,7 +96,6 @@ __all__ = [
     "Treewidth",
     "TreeSASlicer",
     "SimplifyReport",
-    "WaistReport",
     "optimize_code",
     "optimize_exhaustive",
     "optimize_treewidth",
@@ -108,5 +104,4 @@ __all__ = [
     "slice_code",
     "uniform_size_dict",
     "simplify_then_optimize",
-    "waist_refine",
 ]
